@@ -1,0 +1,11 @@
+Filetype: Flipper SubGhz Key File
+Version: 1
+Frequency: 433920000
+Preset: FuriHalSubGhzPresetOok650Async
+Lat: 0.000000
+Lon: 0.000000
+Protocol: BinRAW
+Bit: 227
+TE: 495
+Bit_RAW: 227
+Data_RAW: 00 00 01 00 80 40 21 00 84 21 08 42 10 84 21 08 04 20 10 08 42 01 08 04 20 10 08 42 01

@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flipper-zero-mcp"
+version = "0.1.0"
+description = "MCP server that lets an AI agent control a Flipper Zero over USB or Bluetooth LE (screen, buttons, CLI, files, apps, GPIO)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+  "mcp>=2.3,<3",
+  "pyserial>=3.5",
+  "protobuf>=4.25",
+  "pillow>=10",
+  "bleak>=3.1,<4",
+]
+
+[project.optional-dependencies]
+# dbus-fast lets the BlueZ pairing agent be tested on every OS (bleak pulls it in on Linux).
+test = ["pytest>=8", "anyio>=4", "dbus-fast>=4"]
+
+[project.scripts]
+flipper-zero-mcp = "flipper_zero_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"flipper_zero_mcp.proto" = ["*.proto"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+
+[tool.mypy]
+ignore_missing_imports = true
+warn_unused_ignores = true
+exclude = ["src/flipper_zero_mcp/proto/"]
+
+[[tool.mypy.overrides]]
+# Generated protobuf modules have no type stubs; treat them as Any.
+module = ["flipper_zero_mcp.proto", "flipper_zero_mcp.proto.*"]
+follow_imports = "skip"

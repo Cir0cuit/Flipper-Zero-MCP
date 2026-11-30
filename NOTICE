@@ -1,0 +1,62 @@
+flipper-zero-mcp
+Copyright (c) 2026 flipper-zero-mcp contributors. Licensed under the MIT License (see LICENSE).
+
+This product includes third-party material:
+
+1. Flipper Zero protobuf definitions (src/flipper_zero_mcp/proto/*.proto)
+   Source:  https://github.com/flipperdevices/flipperzero-protobuf
+   Version: release 0.25 (upstream commit 1c84fa48919cbb71d1cc65236fc0ee36740e24c6)
+   Copyright (c) Flipper Devices Inc.
+   The .proto files are vendored unmodified. The *_pb2.py modules next to them were
+   generated from those files with the protocol buffer compiler and are not hand-edited.
+   License: the upstream repository at this version ships no LICENSE file. The files
+   are redistributed here as interface definitions, needed to interoperate with the
+   Flipper Zero firmware, which Flipper Devices publishes under GPL-3.0. They are not
+   relicensed under MIT. If you redistribute this package, check the upstream
+   repository for its current licensing terms.
+
+2. udev rule text in README.md, taken from qFlipper's setup_rules.sh
+   Source:  https://github.com/flipperdevices/qFlipper (GPL-3.0)
+   Copyright (c) Flipper Devices Inc.
+   No qFlipper source code is included. Its backend was used only as a protocol reference.
+
+3. Glyph data of the font HaxrCorp 4089 (src/flipper_zero_mcp/screen.py)
+   Source:  u8g2_font_haxrcorp4089_tr in lib/u8g2/u8g2_fonts.c of
+            https://github.com/flipperdevices/flipperzero-firmware (the u8g2 library's
+            conversion of https://fontstruct.com/fontstructions/show/192981)
+   Copyright (c) sahwar
+   License: Creative Commons Attribution-ShareAlike 3.0
+            (https://creativecommons.org/licenses/by-sa/3.0/). The font data is not relicensed
+            under MIT. The server compares it with the Flipper's screen to read the pairing
+            code and the reason on the crash screen.
+
+4. Flipper Zero device illustration in docs/images/hero.svg
+   Source:  Flipper/Shared/Assets.xcassets/FlipperDevice/FZWhiteNormal.imageset/FZWhiteNormal.svg
+            in https://github.com/flipperdevices/Flipper-iOS-App
+            (commit 2c1c8531953110631ca471251280a1602d118011)
+   Copyright (c) 2020 Flipper Zero (Repository will be open in public soon)
+   License: MIT. Permission is hereby granted, free of charge, to any person obtaining a copy
+            of this software and associated documentation files (the "Software"), to deal in
+            the Software without restriction, including without limitation the rights to use,
+            copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the
+            Software, and to permit persons to whom the Software is furnished to do so, subject
+            to the following conditions: The above copyright notice and this permission notice
+            shall be included in all copies or substantial portions of the Software. THE
+            SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+            INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+            PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+            HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+            OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+            SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+   The drawing shows the "FLIPPER" wordmark on the case. The MIT License does not cover
+   trademarks; see the trademark statement below.
+
+5. Screenshots of the Flipper Zero user interface (docs/images/screens/*.png, and embedded in
+   docs/images/hero.svg)
+   Taken from a Flipper Zero running Momentum firmware. They show the user interface, icons
+   and fonts of https://github.com/flipperdevices/flipperzero-firmware (Flipper Devices Inc.)
+   as modified by https://github.com/Next-Flip/Momentum-Firmware, both published under
+   GPL-3.0. That interface is not relicensed under MIT.
+
+Flipper Zero is a trademark of Flipper Devices Inc. This project is not affiliated with
+or endorsed by Flipper Devices Inc.

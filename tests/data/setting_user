@@ -1,0 +1,17 @@
+Filetype: Flipper SubGhz Setting File
+Version: 1
+Add_standard_frequencies: false
+Frequency: 300000000
+Frequency: 303900000
+Frequency: 312000000
+Frequency: 312100000
+Frequency: 431500000
+Frequency: 433220000
+Frequency: 433420000
+Frequency: 433920000
+Frequency: 434420000
+Frequency: 868350000
+Frequency: 868460000
+Hopper_frequency: 433920000
+Hopper_frequency: 868350000
+Default_frequency: 433920000

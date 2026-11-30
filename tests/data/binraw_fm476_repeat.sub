@@ -1,0 +1,11 @@
+Filetype: Flipper SubGhz Key File
+Version: 1
+Frequency: 433920000
+Preset: FuriHalSubGhzPreset2FSKDev476Async
+Lat: 0.000000
+Lon: 0.000000
+Protocol: BinRAW
+Bit: 357
+TE: 245
+Bit_RAW: 357
+Data_RAW: 15 55 55 55 55 55 55 55 65 A5 59 A6 6A 5A 55 66 9A 95 A5 55 A5 56 66 AA 00 AA AA AA AA CB 4A B3 4C D4 B4 AA CD 35 2B 4A AB 4A AC CD 54

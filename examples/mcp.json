@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "flipper-zero": {
+      "type": "stdio",
+      "command": "flipper-zero-mcp",
+      "args": [],
+      "env": {
+        "FLIPPER_ZERO_PORT": "${FLIPPER_ZERO_PORT:-auto}",
+        "FLIPPER_ZERO_MCP_LOG": "WARNING"
+      }
+    }
+  }
+}
