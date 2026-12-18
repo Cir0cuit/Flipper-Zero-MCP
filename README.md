@@ -12,6 +12,8 @@ manages files and apps, over USB or Bluetooth.
 [![Transport: USB, Bluetooth LE](https://img.shields.io/badge/transport-USB%20%7C%20Bluetooth%20LE-orange.svg)](#bluetooth-le)
 [![50 tools](https://img.shields.io/badge/tools-50-informational.svg)](#tool-reference)
 
+Project page: https://cir0cuit.dev/flipper-zero-mcp
+
 ## What it does
 
 flipper-zero-mcp is a program that runs on your computer, between an AI assistant and your Flipper Zero.
