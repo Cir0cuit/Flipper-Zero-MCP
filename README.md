@@ -1,18 +1,28 @@
 # flipper-zero-mcp
 
-<p align="center"><img src="docs/images/hero.svg" alt="A request to turn off the TV, the assistant's steps through the Infrared app shown as real Flipper Zero screenshots, its question before it transmits, and a Flipper Zero showing the universal TV remote screen." width="100%"></p>
+<!-- mcp-name: io.github.Cir0cuit/flipper-zero-mcp -->
+
+<p align="center"><img src="https://raw.githubusercontent.com/Cir0cuit/Flipper-Zero-MCP/main/docs/images/hero.svg" alt="A request to turn off the TV, the assistant's steps through the Infrared app shown as real Flipper Zero screenshots, its question before it transmits, and a Flipper Zero showing the universal TV remote screen." width="100%"></p>
 
 **Let an AI assistant operate your Flipper Zero.** It sees the screen, presses the buttons, types, and
 manages files and apps, over USB or Bluetooth.
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
-[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://github.com/Cir0cuit/Flipper-Zero-MCP/blob/main/pyproject.toml)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](https://github.com/Cir0cuit/Flipper-Zero-MCP/blob/main/LICENSE)
 [![Platform: Windows, Linux, macOS (USB only)](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS%20%28USB%20only%29-lightgrey.svg)](#quick-start)
 [![MCP server](https://img.shields.io/badge/MCP-server-8A2BE2.svg)](https://modelcontextprotocol.io)
 [![Transport: USB, Bluetooth LE](https://img.shields.io/badge/transport-USB%20%7C%20Bluetooth%20LE-orange.svg)](#bluetooth-le)
 [![50 tools](https://img.shields.io/badge/tools-50-informational.svg)](#tool-reference)
 
-Project page: https://cir0cuit.dev/flipper-zero-mcp
+Project page: https://cir0cuit.dev/flipper-zero-mcp · Listed on [Glama](https://glama.ai/mcp/servers/Cir0cuit/Flipper-Zero-MCP)
+
+**Install** (needs [uv](https://docs.astral.sh/uv/)), then see [Quick start](#quick-start) for serial port access:
+
+```bash
+claude mcp add --scope user flipper-zero -- uvx flipper-zero-mcp
+```
+
+Other MCP clients start the command `uvx flipper-zero-mcp` over stdio.
 
 ## What it does
 
@@ -96,11 +106,11 @@ official firmware and custom firmware. Tools that use the Flipper's command line
 [USB vs Bluetooth tools](#usb-vs-bluetooth-tools)).
 
 <p align="center">
-  <img src="docs/images/screens/desktop.png" alt="Flipper Zero desktop with the status bar and the idle animation" width="192" align="middle">
-  <img src="docs/images/screens/main-menu.png" alt="Main menu grid: Apps, RFID, Infrared, SubGHz, NFC, GPIO" width="192" align="middle">
-  <img src="docs/images/screens/infrared-tv-remote.png" alt="Universal TV remote in portrait: POWER selected, MUTE, CHANNEL up and down, VOLUME plus and minus" width="96" align="middle">
-  <img src="docs/images/screens/nfc-reading.png" alt="NFC app: Reading, hold card next to Flipper's back" width="192" align="middle">
-  <img src="docs/images/screens/subghz-read.png" alt="Sub-GHz Read screen scanning on 433.92 MHz with modulation FM476" width="192" align="middle">
+  <img src="https://raw.githubusercontent.com/Cir0cuit/Flipper-Zero-MCP/main/docs/images/screens/desktop.png" alt="Flipper Zero desktop with the status bar and the idle animation" width="192" align="middle">
+  <img src="https://raw.githubusercontent.com/Cir0cuit/Flipper-Zero-MCP/main/docs/images/screens/main-menu.png" alt="Main menu grid: Apps, RFID, Infrared, SubGHz, NFC, GPIO" width="192" align="middle">
+  <img src="https://raw.githubusercontent.com/Cir0cuit/Flipper-Zero-MCP/main/docs/images/screens/infrared-tv-remote.png" alt="Universal TV remote in portrait: POWER selected, MUTE, CHANNEL up and down, VOLUME plus and minus" width="96" align="middle">
+  <img src="https://raw.githubusercontent.com/Cir0cuit/Flipper-Zero-MCP/main/docs/images/screens/nfc-reading.png" alt="NFC app: Reading, hold card next to Flipper's back" width="192" align="middle">
+  <img src="https://raw.githubusercontent.com/Cir0cuit/Flipper-Zero-MCP/main/docs/images/screens/subghz-read.png" alt="Sub-GHz Read screen scanning on 433.92 MHz with modulation FM476" width="192" align="middle">
 </p>
 <p align="center"><sub>Unedited screenshots taken through the server from a Flipper Zero running Momentum
 firmware: desktop, main menu, universal TV remote (shown upright, as the device is held for it), NFC
@@ -149,7 +159,14 @@ official Flipper Android app (Bluetooth).
 
 ## Quick start
 
-**1. Install and register.** Linux and macOS (on Debian / Ubuntu, install the venv module first with
+**1. Install and register.** With [uv](https://docs.astral.sh/uv/) installed, one command does both.
+`uvx` downloads the package from PyPI on first start and runs it in its own environment:
+
+```bash
+claude mcp add --scope user flipper-zero -- uvx flipper-zero-mcp
+```
+
+From source instead, Linux and macOS (on Debian / Ubuntu, install the venv module first with
 `sudo apt install python3-venv`):
 
 ```bash
@@ -244,7 +261,13 @@ The install puts a `flipper-zero-mcp` console script into the virtual environmen
 `python -m flipper_zero_mcp` does the same thing. The server speaks MCP over stdio: a client other than
 Claude Code starts it with the command `flipper-zero-mcp`, with no arguments.
 
-pip, with the test dependencies:
+From PyPI, into the current environment:
+
+```bash
+pip install flipper-zero-mcp
+```
+
+pip, from a clone, with the test dependencies:
 
 ```bash
 pip install -e '.[test]'
@@ -323,7 +346,7 @@ claude mcp add --scope user flipper-zero -- /path/to/Flipper-Zero-MCP/.venv/bin/
 ```
 
 Or, for a whole project, put a `.mcp.json` in the project root. A copy is in
-[`examples/mcp.json`](examples/mcp.json). Replace `flipper-zero-mcp` with the full path from the quick
+[`examples/mcp.json`](https://github.com/Cir0cuit/Flipper-Zero-MCP/blob/main/examples/mcp.json). Replace `flipper-zero-mcp` with the full path from the quick
 start if the script is not on your `PATH`:
 
 ```json
@@ -775,7 +798,7 @@ pip install mypy && python -m mypy src/flipper_zero_mcp   # optional type check
 The test suite also runs on GitHub Actions (`.github/workflows/tests.yml`) on Python 3.10 to 3.13, with a
 mypy type check.
 
-[`docs/DESIGN.md`](docs/DESIGN.md) is the design contract and the summary of the protocol facts (with firmware references)
+[`docs/DESIGN.md`](https://github.com/Cir0cuit/Flipper-Zero-MCP/blob/main/docs/DESIGN.md) is the design contract and the summary of the protocol facts (with firmware references)
 that the implementation relies on.
 
 ## Credits
@@ -785,7 +808,7 @@ that the implementation relies on.
   No qFlipper code is included (qFlipper is GPL-3.0).
 - [flipperzero-protobuf](https://github.com/flipperdevices/flipperzero-protobuf) by Flipper Devices. The
   `.proto` files in `src/flipper_zero_mcp/proto/` are from release **0.25**, and the `*_pb2.py` modules were
-  generated from them. See [NOTICE](NOTICE).
+  generated from them. See [NOTICE](https://github.com/Cir0cuit/Flipper-Zero-MCP/blob/main/NOTICE).
 - [flipperzero-firmware](https://github.com/flipperdevices/flipperzero-firmware). The CLI,
   `text_input.c` keyboard and RPC behaviour were taken from its source.
 - [flipperzero_protobuf_py](https://github.com/flipperdevices/flipperzero_protobuf_py), a reference for
@@ -794,7 +817,7 @@ that the implementation relies on.
   Bluetooth connection sequence, flow control and pairing.
 - [Flipper iOS app](https://github.com/flipperdevices/Flipper-iOS-App) on GitHub. The Flipper Zero device
   illustration in the banner comes from it: Copyright (c) 2020 Flipper Zero, used under the MIT License.
-  See [NOTICE](NOTICE).
+  See [NOTICE](https://github.com/Cir0cuit/Flipper-Zero-MCP/blob/main/NOTICE).
 - The screenshots in the banner and under [What it does](#what-it-does) show the user interface of the
   Flipper Zero firmware by Flipper Devices as modified by
   [Momentum firmware](https://github.com/Next-Flip/Momentum-Firmware) (both GPL-3.0). The interface and
@@ -808,5 +831,5 @@ Flipper Devices.
 
 ## License
 
-GPL-3.0-only (see [LICENSE](LICENSE)). The vendored protobuf definitions come from the Flipper Zero
-firmware project, which is also GPL-3.0; see [NOTICE](NOTICE).
+GPL-3.0-only (see [LICENSE](https://github.com/Cir0cuit/Flipper-Zero-MCP/blob/main/LICENSE)). The vendored protobuf definitions come from the Flipper Zero
+firmware project, which is also GPL-3.0; see [NOTICE](https://github.com/Cir0cuit/Flipper-Zero-MCP/blob/main/NOTICE).

@@ -5,11 +5,32 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "flipper-zero-mcp"
 version = "0.1.0"
-description = "MCP server that lets an AI agent control a Flipper Zero over USB or Bluetooth LE (screen, buttons, CLI, files, apps, GPIO)"
+description = "MCP server that lets an AI assistant operate a Flipper Zero over USB or Bluetooth LE: screen, buttons, files, apps, CLI, GPIO and Sub-GHz capture analysis."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "GPL-3.0-only"
 license-files = ["LICENSE", "NOTICE"]
+keywords = [
+  "flipper-zero", "flipper", "mcp", "mcp-server", "model-context-protocol",
+  "ai-assistant", "claude", "bluetooth-low-energy", "usb", "sub-ghz",
+  "infrared", "nfc", "rfid", "gpio",
+]
+classifiers = [
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Information Technology",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Software Development :: Embedded Systems",
+  "Topic :: System :: Hardware",
+]
 dependencies = [
   "mcp>=2.3,<3",
   "pyserial>=3.5",
@@ -17,6 +38,11 @@ dependencies = [
   "pillow>=10",
   "bleak>=3.1,<4",
 ]
+
+[project.urls]
+Homepage = "https://cir0cuit.dev/flipper-zero-mcp"
+Source = "https://github.com/Cir0cuit/Flipper-Zero-MCP"
+Issues = "https://github.com/Cir0cuit/Flipper-Zero-MCP/issues"
 
 [project.optional-dependencies]
 # dbus-fast lets the BlueZ pairing agent be tested on every OS (bleak pulls it in on Linux).

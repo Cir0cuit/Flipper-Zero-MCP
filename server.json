@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Cir0cuit/flipper-zero-mcp",
+  "title": "Flipper Zero",
+  "description": "Operate a Flipper Zero over USB or Bluetooth LE: screen, buttons, files, apps, CLI, GPIO, Sub-GHz",
+  "websiteUrl": "https://cir0cuit.dev/flipper-zero-mcp",
+  "repository": {
+    "url": "https://github.com/Cir0cuit/Flipper-Zero-MCP",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "flipper-zero-mcp",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": { "type": "stdio" },
+      "environmentVariables": [
+        { "name": "FLIPPER_ZERO_PORT", "description": "Serial port; unset, empty or auto finds the first Flipper", "isRequired": false },
+        { "name": "FLIPPER_ZERO_TRANSPORT", "description": "usb (default) or ble", "isRequired": false },
+        { "name": "FLIPPER_ZERO_BLE_ADDRESS", "description": "Bluetooth address of the paired Flipper, for FLIPPER_ZERO_TRANSPORT=ble", "isRequired": false },
+        { "name": "FLIPPER_ZERO_MCP_LOG", "description": "Log level on stderr: DEBUG, INFO, WARNING (default), ERROR", "isRequired": false }
+      ]
+    }
+  ]
+}
