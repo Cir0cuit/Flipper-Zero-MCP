@@ -5,7 +5,6 @@
 **Let an AI assistant operate your Flipper Zero.** It sees the screen, presses the buttons, types, and
 manages files and apps, over USB or Bluetooth.
 
-[![tests](https://github.com/Cir0cuit/Flipper-Zero-MCP/actions/workflows/tests.yml/badge.svg)](https://github.com/Cir0cuit/Flipper-Zero-MCP/actions/workflows/tests.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![Platform: Windows, Linux, macOS (USB only)](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS%20%28USB%20only%29-lightgrey.svg)](#quick-start)
