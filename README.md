@@ -7,7 +7,7 @@ manages files and apps, over USB or Bluetooth.
 
 [![tests](https://github.com/Cir0cuit/Flipper-Zero-MCP/actions/workflows/tests.yml/badge.svg)](https://github.com/Cir0cuit/Flipper-Zero-MCP/actions/workflows/tests.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![Platform: Windows, Linux, macOS (USB only)](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS%20%28USB%20only%29-lightgrey.svg)](#quick-start)
 [![MCP server](https://img.shields.io/badge/MCP-server-8A2BE2.svg)](https://modelcontextprotocol.io)
 [![Transport: USB, Bluetooth LE](https://img.shields.io/badge/transport-USB%20%7C%20Bluetooth%20LE-orange.svg)](#bluetooth-le)
@@ -807,5 +807,5 @@ Flipper Devices.
 
 ## License
 
-MIT (see [LICENSE](LICENSE)). The vendored protobuf definitions come from their upstream project; see
-[NOTICE](NOTICE).
+GPL-3.0-only (see [LICENSE](LICENSE)). The vendored protobuf definitions come from the Flipper Zero
+firmware project, which is also GPL-3.0; see [NOTICE](NOTICE).
