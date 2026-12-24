@@ -13,6 +13,8 @@ manages files and apps, over USB or Bluetooth.
 [![MCP server](https://img.shields.io/badge/MCP-server-8A2BE2.svg)](https://modelcontextprotocol.io)
 [![Transport: USB, Bluetooth LE](https://img.shields.io/badge/transport-USB%20%7C%20Bluetooth%20LE-orange.svg)](#bluetooth-le)
 [![50 tools](https://img.shields.io/badge/tools-50-informational.svg)](#tool-reference)
+[![Version on PyPI](https://img.shields.io/pypi/v/flipper-zero-mcp?logo=pypi&logoColor=white)](https://pypi.org/project/flipper-zero-mcp/)
+[![Tests status](https://img.shields.io/github/actions/workflow/status/Cir0cuit/Flipper-Zero-MCP/tests.yml?branch=main&event=push&label=tests&logo=github&logoColor=white)](https://github.com/Cir0cuit/Flipper-Zero-MCP/actions/workflows/tests.yml)
 
 Project page: https://cir0cuit.dev/flipper-zero-mcp · Listed on [Glama](https://glama.ai/mcp/servers/Cir0cuit/Flipper-Zero-MCP)
 
