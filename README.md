@@ -107,17 +107,6 @@ app's menus it reads every screen before it presses the next button, because men
 official firmware and custom firmware. Tools that use the Flipper's command line need USB (see
 [USB vs Bluetooth tools](#usb-vs-bluetooth-tools)).
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/Cir0cuit/Flipper-Zero-MCP/main/docs/images/screens/desktop.png" alt="Flipper Zero desktop with the status bar and the idle animation" width="192" align="middle">
-  <img src="https://raw.githubusercontent.com/Cir0cuit/Flipper-Zero-MCP/main/docs/images/screens/main-menu.png" alt="Main menu grid: Apps, RFID, Infrared, SubGHz, NFC, GPIO" width="192" align="middle">
-  <img src="https://raw.githubusercontent.com/Cir0cuit/Flipper-Zero-MCP/main/docs/images/screens/infrared-tv-remote.png" alt="Universal TV remote in portrait: POWER selected, MUTE, CHANNEL up and down, VOLUME plus and minus" width="96" align="middle">
-  <img src="https://raw.githubusercontent.com/Cir0cuit/Flipper-Zero-MCP/main/docs/images/screens/nfc-reading.png" alt="NFC app: Reading, hold card next to Flipper's back" width="192" align="middle">
-  <img src="https://raw.githubusercontent.com/Cir0cuit/Flipper-Zero-MCP/main/docs/images/screens/subghz-read.png" alt="Sub-GHz Read screen scanning on 433.92 MHz with modulation FM476" width="192" align="middle">
-</p>
-<p align="center"><sub>Unedited screenshots taken through the server from a Flipper Zero running Momentum
-firmware: desktop, main menu, universal TV remote (shown upright, as the device is held for it), NFC
-read and Sub-GHz Read.</sub></p>
-
 To do that, the assistant can:
 
 - **see** the 128x64 screen, as a PNG and as a pixel-exact text rendering,
