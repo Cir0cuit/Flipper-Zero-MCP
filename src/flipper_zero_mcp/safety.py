@@ -9,22 +9,36 @@ reason so the server can gate it:
 * ``FORBIDDEN`` — never run (would desync or kill the serial session).
 * ``DANGEROUS`` — only with explicit ``confirm=True`` after asking the user.
 * ``CAUTION`` — streaming / long-running; the server requires ``interrupt_after``.
-* ``SAFE`` — everything else.
+* ``SAFE`` — the rest of the commands the firmware forks ship. A name that is not in the table is
+  ``DANGEROUS``: it may be a CLI plugin from the SD card (``/ext/apps_data/cli/plugins``).
 
 The command table is derived from the firmware CLI (``applications/services/cli``,
 ``storage_cli.c``, ``power_cli.c``, the radio plugins …). Matching is robust to surrounding
 and repeated whitespace, letter case and quoting. Where firmware does prefix matching of
 sub-commands (``ir``) the classifier does too, and unknown sub-commands of dangerous command
 families are treated conservatively.
+
+:func:`cli_command_transmits` and :func:`nfc_command_transmits` answer a second question, for the
+"never transmit" switch that not even ``confirm=True`` overrides: does the command send a signal?
 """
 
 from __future__ import annotations
 
+import difflib
 import enum
 import logging
 import shlex
 
-__all__ = ["Risk", "classify_cli_command", "classify_nfc_command", "is_js_runner"]
+from flipper_zero_mcp.firmware import EMULATE_ON_LOAD_APPS, canonical_app
+
+__all__ = [
+    "Risk",
+    "classify_cli_command",
+    "classify_nfc_command",
+    "cli_command_transmits",
+    "is_js_runner",
+    "nfc_command_transmits",
+]
 
 logger = logging.getLogger("flipper_zero_mcp.safety")
 
@@ -42,24 +56,32 @@ _RF_TX = "transmits radio signals (may be illegal in your region and affects nea
 
 
 def _tokens(command: str) -> list[str]:
-    """Split a command line like the firmware does (whitespace, optional double quotes)."""
+    """Split a command line like the firmware does (whitespace, optional double quotes).
+
+    Single quotes and backslashes are ordinary characters to the firmware.
+    """
+    lexer = shlex.shlex(command, posix=True)
+    lexer.whitespace_split = True
+    lexer.quotes, lexer.escape, lexer.commenters = '"', "", ""
     try:
-        parts = shlex.split(command, posix=True)
+        parts = list(lexer)
     except ValueError:  # unbalanced quotes: fall back to plain whitespace splitting
         parts = command.split()
     return [p for p in parts if p]
 
 
-_JS_RUNNER_NAMES = ("js runner", "js_app")
-
-
 def is_js_runner(name: str, args: str = "") -> bool:
     """``True`` if starting app ``name`` with ``args`` runs a JavaScript program.
 
-    The loader finds apps by name *or* appid (``loader.c``), and the system app ``js_app``
+    The loader finds apps by name, appid or ``.fap`` path (``loader.c``), and the app ``js_app``
     ("JS Runner") runs the script given as its argument immediately (``js_app.c``).
     """
-    return name.strip().lower() in _JS_RUNNER_NAMES or args.strip().lower().endswith(".js")
+    return canonical_app(name) == "JS Runner" or args.strip().lower().endswith(".js")
+
+
+#: ``storage`` sub-commands that only read, or refuse to replace anything (``copy`` creates its
+#: destination with FSOM_CREATE_NEW).
+_STORAGE_SAFE = {"info", "stat", "list", "tree", "read", "copy", "mkdir", "md5", "timestamp"}
 
 
 def _classify_storage(args: list[str]) -> tuple[Risk, str]:
@@ -90,7 +112,11 @@ def _classify_storage(args: list[str]) -> tuple[Risk, str]:
         return Risk.DANGEROUS, "storage rename silently deletes an existing destination file"
     if sub == "extract":
         return Risk.DANGEROUS, "storage extract overwrites existing files with the archive contents"
-    return Risk.SAFE, f"storage {sub or '(usage)'} is read-only or non-destructive"
+    if sub == "migrate":  # Momentum and RogueMaster (storage_common_migrate)
+        return Risk.DANGEROUS, "storage migrate merges a folder into another one and deletes the source"
+    if sub in _STORAGE_SAFE or not sub:
+        return Risk.SAFE, f"storage {sub or '(usage)'} is read-only or non-destructive"
+    return Risk.DANGEROUS, f"unknown storage sub-command {sub!r} (may change or delete files)"
 
 
 def _classify_power(args: list[str]) -> tuple[Risk, str]:
@@ -114,7 +140,7 @@ def _classify_subghz(args: list[str]) -> tuple[Risk, str]:
     if sub in ("rx", "rx_raw", "rx_carrier", "decode_raw"):
         return Risk.CAUTION, f"subghz {sub} runs until Ctrl+C; run it with interrupt_after"
     if sub in ("encrypt_keeloq", "encrypt_raw"):
-        return Risk.SAFE, f"subghz {sub} only processes files"
+        return Risk.DANGEROUS, f"subghz {sub} overwrites its output file"
     if not sub:
         return Risk.SAFE, "subghz without arguments only prints usage"
     return Risk.DANGEROUS, f"unknown subghz sub-command {sub!r} (may transmit)"
@@ -131,6 +157,8 @@ def _classify_ir(args: list[str]) -> tuple[Risk, str]:
         if len(args) >= 2 and args[1].lower() == "list":
             return Risk.SAFE, "ir universal list only lists signals"
         return Risk.DANGEROUS, f"ir universal brute-forces a remote and {_RF_TX}"
+    if sub.startswith("decode") and len(args) > 2:
+        return Risk.DANGEROUS, "ir decode with an output file overwrites that file"
     if sub.startswith("decode") or not sub:
         return Risk.SAFE, "ir decode/usage does not transmit"
     return Risk.SAFE, f"ir {sub} is not a known sub-command (prints usage)"
@@ -140,8 +168,10 @@ def _classify_rfid(args: list[str]) -> tuple[Risk, str]:
     sub = args[0].lower() if args else ""
     if sub in ("write", "emulate", "raw_emulate"):
         return Risk.DANGEROUS, f"rfid {sub} writes to or emulates a 125 kHz tag ({_RF_TX})"
-    if sub in ("read", "raw_read"):
-        return Risk.CAUTION, f"rfid {sub} runs until a tag is read or Ctrl+C; run it with interrupt_after"
+    if sub == "raw_read":
+        return Risk.CAUTION, "rfid raw_read writes the given file until Ctrl+C; run it with interrupt_after"
+    if sub == "read":
+        return Risk.CAUTION, "rfid read runs until a tag is read or Ctrl+C; run it with interrupt_after"
     if sub == "raw_analyze" or not sub:
         return Risk.SAFE, "rfid raw_analyze/usage only processes files"
     return Risk.DANGEROUS, f"unknown rfid sub-command {sub!r} (may write or emulate)"
@@ -211,8 +241,12 @@ def _classify_loader(args: list[str]) -> tuple[Risk, str]:
             "loader close sends the app an exit signal; scene-based apps (tpms_reader, unitemp, weather_station "
             "derivatives) then skip their cleanup and crash the Flipper (furi_check failed). Use app_exit instead"
         )
-    if sub == "open" and len(args) >= 2 and is_js_runner(args[1], args[2] if len(args) > 2 else ""):
-        return Risk.DANGEROUS, "loader open of JS Runner runs an arbitrary JavaScript program on the Flipper"
+    if sub == "open" and len(args) >= 2:
+        app, app_args = args[1], " ".join(args[2:])  # an argument with spaces may come unquoted
+        if is_js_runner(app, app_args):
+            return Risk.DANGEROUS, "loader open of JS Runner runs an arbitrary JavaScript program on the Flipper"
+        if app_args and canonical_app(app) in EMULATE_ON_LOAD_APPS:
+            return Risk.DANGEROUS, f"loader open of {canonical_app(app)} with a file starts emulating it at once"
     return Risk.SAFE, f"loader {sub or '(usage)'} is safe"
 
 
@@ -222,17 +256,42 @@ def _classify_top(args: list[str]) -> tuple[Risk, str]:
     return Risk.CAUTION, "top refreshes until Ctrl+C (use 'top 0' for one snapshot)"
 
 
+#: Buttons that send on a "Send" screen: OK, and the arrows (other buttons of the same remote).
+_SENDING_KEYS = {"ok", "up", "down", "left", "right"}
+
+
 def _classify_input(args: list[str]) -> tuple[Risk, str]:
     sub = args[0].lower() if args else ""
     if sub == "dump":
         return Risk.CAUTION, "input dump streams input events until Ctrl+C; run it with interrupt_after"
-    return Risk.SAFE, "input send injects a single button event"
+    if sub == "keyboard":  # Momentum and RogueMaster
+        return Risk.CAUTION, (
+            "input keyboard turns everything typed into button and text events until Ctrl+C; use the "
+            "type_text or press_button tool instead, or run it with interrupt_after"
+        )
+    if sub == "send":
+        key = args[1].lower() if len(args) > 1 else ""
+        if key in _SENDING_KEYS:
+            return Risk.DANGEROUS, (
+                f"input send {key} presses a button unseen: on a \"Send\" screen it transmits. Use "
+                "press_button or navigate, which check the screen first"
+            )
+        return Risk.SAFE, "input send back only goes back" if key == "back" else "input send prints its usage"
+    if not sub:
+        return Risk.SAFE, "input without arguments only prints usage"
+    return Risk.CAUTION, f"unknown input sub-command {sub!r} (may run until Ctrl+C; run it with interrupt_after)"
 
 
 def _classify_date(args: list[str]) -> tuple[Risk, str]:
     if args:
         return Risk.DANGEROUS, "date with arguments sets the real-time clock"
     return Risk.SAFE, "date without arguments only prints the clock"
+
+
+def _classify_sysctl(args: list[str]) -> tuple[Risk, str]:
+    if args:
+        return Risk.DANGEROUS, "sysctl changes system debug / heap tracking settings"
+    return Risk.SAFE, "sysctl without arguments only prints usage"
 
 
 def _classify_vibro(args: list[str]) -> tuple[Risk, str]:
@@ -259,14 +318,32 @@ _FORBIDDEN: dict[str, str] = {
 
 _DANGEROUS_ALWAYS: dict[str, str] = {
     "factory_reset": "factory_reset wipes the internal storage and reboots",
-    "sysctl": "sysctl changes system debug / heap tracking settings",
     "js": "js runs an arbitrary JavaScript program on the Flipper",
+    "subghz_chat": f"subghz_chat (older firmware) {_RF_TX}",
 }
 
 _CAUTION_ALWAYS: dict[str, str] = {
     "log": "log streams system logs until Ctrl+C; run it with interrupt_after",
     "echo": "echo echoes input until Ctrl+C; run it with interrupt_after",
     "sleep": "sleep blocks until the time elapses or Ctrl+C; run it with interrupt_after",
+}
+
+#: Commands of the four firmware forks that neither change anything lasting nor run on.
+_SAFE_ALWAYS: dict[str, str] = {
+    "device_info": "device_info only prints information",
+    "info": "info only prints information",
+    "uptime": "uptime only prints information",
+    "free": "free only prints information",
+    "free_blocks": "free_blocks only prints information",
+    "help": "help lists the commands",
+    "src": "src prints where the source code is",
+    "neofetch": "neofetch only prints information",
+    "hello_world": "hello_world prints a greeting",
+    "clear": "clear clears the terminal",
+    "reload_ext_cmds": "reload_ext_cmds looks for CLI plugins on the SD card again",
+    "i2c": "i2c scans the external I2C bus for addresses",
+    "led": "led sets the LED or the backlight",
+    "buzzer": "buzzer plays notes",
 }
 
 _SUBCOMMAND_CLASSIFIERS = {
@@ -286,6 +363,7 @@ _SUBCOMMAND_CLASSIFIERS = {
     "date": _classify_date,
     "vibro": _classify_vibro,
     "onewire": _classify_onewire,
+    "sysctl": _classify_sysctl,
 }
 
 # Command aliases mapped to their canonical name.
@@ -296,8 +374,18 @@ _ALIASES: dict[str, str] = {
     "lfrfid": "rfid",
     "ibutton": "ikey",
     "sub-ghz": "subghz",
-    "subghz_chat": "subghz",
 }
+
+
+_KNOWN_COMMANDS = sorted(
+    {*_FORBIDDEN, *_DANGEROUS_ALWAYS, *_CAUTION_ALWAYS, *_SAFE_ALWAYS, *_SUBCOMMAND_CLASSIFIERS, *_ALIASES}
+)
+
+
+def _classify_unknown(name: str) -> tuple[Risk, str]:
+    close = difflib.get_close_matches(name, _KNOWN_COMMANDS, n=1)
+    hint = f"; did you mean {close[0]!r}?" if close else ""
+    return Risk.DANGEROUS, f"{name!r} is not a firmware command, it may be a CLI plugin from the SD card{hint}"
 
 
 def classify_cli_command(command: str) -> tuple[Risk, str]:
@@ -339,10 +427,47 @@ def classify_cli_command(command: str) -> tuple[Risk, str]:
         result = (Risk.CAUTION, _CAUTION_ALWAYS[name])
     elif name in _SUBCOMMAND_CLASSIFIERS:
         result = _SUBCOMMAND_CLASSIFIERS[name](args)
+    elif name in _SAFE_ALWAYS:
+        result = (Risk.SAFE, _SAFE_ALWAYS[name])
     else:
-        result = (Risk.SAFE, f"{name} is not known to be dangerous or long-running")
+        result = _classify_unknown(name)
     logger.debug("classified %r as %s: %s", command, result[0].value, result[1])
     return result
+
+
+#: Sub-commands of the radio commands that do not send; all others (and unknown ones) do.
+_NOT_TRANSMITTING: dict[str, set[str]] = {
+    "subghz": {"", "rx", "rx_raw", "rx_carrier", "decode_raw", "encrypt_keeloq", "encrypt_raw"},
+    "rfid": {"", "read", "raw_read", "raw_analyze"},
+    "ikey": {"", "read"},
+    "bt": {"", "hci_info", "rx_carrier", "rx_packet"},
+}
+
+
+def cli_command_transmits(command: str) -> bool:
+    """``True`` if a CLI command line sends a signal or emulates, for a "never transmit" switch.
+
+    Counted: Sub-GHz, infrared, 125 kHz, iButton and Bluetooth test transmissions, writing tags and
+    keys, and opening an app that emulates its file at once. What cannot be checked counts too:
+    JavaScript, CLI plugins and unknown sub-commands, and ``input send`` of OK or an arrow (a
+    "Send" screen may be open). Reading a tag does not count, although the reader's field is on.
+    The ``nfc`` subshell is not covered: see :func:`nfc_command_transmits`.
+    """
+    tokens = _tokens(command)
+    if not tokens:
+        return False
+    name = _ALIASES.get(tokens[0].lower(), tokens[0].lower())
+    args = tokens[1:]
+    sub = args[0].lower() if args else ""
+    if name in _NOT_TRANSMITTING:
+        return sub not in _NOT_TRANSMITTING[name]
+    if name == "ir":  # matched by prefix, see _classify_ir
+        return _classify_ir(args)[0] is Risk.DANGEROUS and not sub.startswith("decode")
+    if name == "loader":
+        return sub == "open" and _classify_loader(args)[0] is Risk.DANGEROUS
+    if name == "input":
+        return _classify_input(args)[0] is Risk.DANGEROUS
+    return name in ("js", "subghz_chat") or name not in _KNOWN_COMMANDS
 
 
 # ----------------------------------------------------------------------------------------------
@@ -528,3 +653,16 @@ def classify_nfc_command(command: str) -> tuple[Risk, str, bool]:
         "raw sends an arbitrary frame: it can write, lock or password-protect a card, and a wrong "
         "PWD_AUTH counts against AUTHLIM; -k keeps the field on until the session ends"
     ), False
+
+
+def nfc_command_transmits(command: str) -> bool:
+    """``True`` if an NFC CLI line emulates, writes or sends frames of its own.
+
+    Commands that only read a card (``scanner``, ``dump``, ``mfu info``/``rdbl``, the read opcodes
+    of ``raw``) do not count, although the 13.56 MHz reader field is on meanwhile. ``field``, which
+    does nothing but switch that field on, does.
+    """
+    words = command.split()
+    if not words or words[0].lower() == "dump":  # dump -f only needs a confirmation for its file
+        return False
+    return classify_nfc_command(command)[0] is Risk.DANGEROUS

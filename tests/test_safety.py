@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import pytest
 
-from flipper_zero_mcp.safety import Risk, classify_cli_command
+from flipper_zero_mcp.safety import (
+    Risk,
+    classify_cli_command,
+    classify_nfc_command,
+    cli_command_transmits,
+    is_js_runner,
+    nfc_command_transmits,
+)
 
 DANGEROUS = [
     "factory_reset",
@@ -52,6 +59,25 @@ DANGEROUS = [
     "loader open js_app /ext/scripts/x.js",
     'loader open "JS Runner" /ext/scripts/x.js',
     "loader open SomeApp /ext/scripts/x.js",
+    "loader open /ext/apps/assets/js_app.fap /ext/scripts/my script.js",  # unquoted space
+    # apps that emulate their file at once, by name, appid and .fap path
+    "loader open NFC /ext/nfc/x.nfc",
+    "loader open nfc /ext/nfc/x.nfc",
+    "loader open /ext/apps/NFC/nfc.fap /ext/nfc/x.nfc",
+    'loader open "125 kHz RFID" /ext/lfrfid/x.rfid',
+    "loader open iButton /ext/ibutton/x.ibtn",
+    # OK and the arrows transmit on a "Send" screen; press_button looks at the screen first
+    "input send ok short",
+    "input send OK press",
+    "input send left short",
+    "storage migrate /ext/subghz /ext/backup",  # Momentum/RogueMaster: deletes the source
+    "storage frobnicate /ext/a",
+    "ir decode /ext/infrared/a.ir /ext/infrared/TV.ir",  # FSOM_CREATE_ALWAYS
+    "subghz encrypt_raw /ext/a /ext/b 0011223344556677",
+    "subghz encrypt_keeloq /ext/a /ext/b 0011223344556677",
+    "my_plugin wipe",  # /ext/apps_data/cli/plugins/cli_my_plugin.fal
+    "subghz_chat 433920000",
+    "ir decode '/ext/a b'",  # single quotes do not group: the second word is the output file
 ]
 
 FORBIDDEN = [
@@ -101,6 +127,7 @@ CAUTION = [
     "ikey read",
     "crypto encrypt 1 00",
     "bt rx_carrier 19",
+    "input keyboard",  # Momentum/RogueMaster: reads keys until Ctrl+C
 ]
 
 SAFE = [
@@ -128,7 +155,8 @@ SAFE = [
     "storage md5 /ext/badusb/demo.txt",
     "storage mkdir /ext/new",
     "storage timestamp /ext",
-    "input send ok short",
+    "input send back short",
+    "input",
     "vibro 0",
     "gpio read PA7",
     "ir universal list tv",
@@ -140,7 +168,14 @@ SAFE = [
     "power",
     "led r 255",
     "neofetch",
-    "some_unknown_command arg",
+    "buzzer play A4",
+    "hello_world",
+    "i2c",
+    "reload_ext_cmds",
+    "src",  # Momentum/RogueMaster
+    "clear",  # Momentum/RogueMaster
+    "sysctl",
+    "subghz",
 ]
 
 
@@ -207,3 +242,98 @@ def test_returns_tuple() -> None:
     result = classify_cli_command("uptime")
     assert isinstance(result, tuple) and len(result) == 2
     assert isinstance(result[0], Risk) and isinstance(result[1], str)
+
+
+def test_unknown_command_names_the_closest_one() -> None:
+    risk, reason = classify_cli_command("uptme")
+    assert risk is Risk.DANGEROUS and "'uptime'" in reason and "plugin" in reason
+    assert "did you mean" not in classify_cli_command("zzzzzz")[1]
+
+
+def test_input_send_names_the_tool_that_checks_the_screen() -> None:
+    assert "press_button" in classify_cli_command("input send ok short")[1]
+    assert "type_text" in classify_cli_command("input keyboard")[1]
+
+
+def test_is_js_runner_knows_the_fap_path() -> None:
+    assert is_js_runner("/ext/apps/assets/js_app.fap") and is_js_runner("JS Runner") and is_js_runner("js_app")
+    assert not is_js_runner("NFC", "/ext/nfc/x.nfc")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "subghz tx 0000AB 433920000 400 10 0",
+        "subghz tx_from_file /ext/subghz/Garage.sub",
+        "SUBGHZ chat 433920000",
+        "subghz frobnicate",
+        "ir tx NEC 0x04 0x08",
+        "ir txraw",
+        "ir universal tv Power",
+        "rfid write EM4100 0102030405",
+        "rfid emulate EM4100 0102030405",
+        "ikey emulate Dallas 0102030405060708",
+        "bt tx_carrier 19 0",
+        "loader open nfc /ext/nfc/x.nfc",
+        "loader open js_app /ext/scripts/x.js",
+        "input send ok short",
+        "js /ext/scripts/x.js",
+        "my_plugin go",
+    ],
+)
+def test_transmitting_commands(command: str) -> None:
+    assert cli_command_transmits(command) is True
+    assert classify_cli_command(command)[0] is Risk.DANGEROUS  # never less than a confirmation
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "",
+        "uptime",
+        "!",
+        "subghz",
+        "subghz rx 433920000",
+        "subghz decode_raw /ext/subghz/raw.sub",
+        "ir rx",
+        "ir decode /ext/a.ir /ext/b.ir",
+        "ir universal list tv",
+        "rfid read",
+        "ikey read",
+        "bt hci_info",
+        "loader open NFC",
+        "loader open Sub-GHz /ext/subghz/a.sub",
+        "loader close",
+        "input send back short",
+        "input dump",
+        "factory_reset",
+        "power off",
+        "storage remove /ext/a",
+    ],
+)
+def test_commands_that_do_not_transmit(command: str) -> None:
+    assert cli_command_transmits(command) is False
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("emulate -f /ext/nfc/x.nfc", True),
+        ("field", True),
+        ("mfu wrbl -b 4 -d 01020304", True),
+        ("raw -p 14a -d A2", True),
+        ("apdu -d 00A40400", True),
+        ("emulate -h", False),
+        ("scanner", False),
+        ("dump -f /ext/nfc/x.nfc", False),
+        ("mfu info", False),
+        ("mfu rdbl -b 4", False),
+        ("raw -p 14a -d 3004", False),
+        ("help", False),
+        ("", False),
+    ],
+)
+def test_nfc_command_transmits(command: str, expected: bool) -> None:
+    assert nfc_command_transmits(command) is expected
+    if expected:
+        assert classify_nfc_command(command)[0] is Risk.DANGEROUS

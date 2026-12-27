@@ -8,19 +8,22 @@
     "url": "https://github.com/Cir0cuit/Flipper-Zero-MCP",
     "source": "github"
   },
-  "version": "0.1.0",
+  "version": "0.2.0",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "flipper-zero-mcp",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "runtimeHint": "uvx",
       "transport": { "type": "stdio" },
       "environmentVariables": [
         { "name": "FLIPPER_ZERO_PORT", "description": "Serial port; unset, empty or auto finds the first Flipper", "isRequired": false },
         { "name": "FLIPPER_ZERO_TRANSPORT", "description": "usb (default) or ble", "isRequired": false },
         { "name": "FLIPPER_ZERO_BLE_ADDRESS", "description": "Bluetooth address of the paired Flipper, for FLIPPER_ZERO_TRANSPORT=ble", "isRequired": false },
+        { "name": "FLIPPER_ZERO_READ_ONLY", "description": "1 = offer only tools that change nothing on the Flipper", "isRequired": false },
+        { "name": "FLIPPER_ZERO_NO_TX", "description": "1 = never transmit or emulate, whatever the model confirms", "isRequired": false },
+        { "name": "FLIPPER_ZERO_TOOLSETS", "description": "Comma-separated tool groups to offer (default: all)", "isRequired": false },
         { "name": "FLIPPER_ZERO_MCP_LOG", "description": "Log level on stderr: DEBUG, INFO, WARNING (default), ERROR", "isRequired": false }
       ]
     }

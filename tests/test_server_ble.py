@@ -22,8 +22,11 @@ from flipper_zero_mcp.errors import FlipperDisconnected, FlipperNotFound, Flippe
 from flipper_zero_mcp.server import BleBackend, _changes_by_itself, _explain, _same_flipper, create_server
 from flipper_zero_mcp.testing.fake_ble import FakeBlePeripheral
 from flipper_zero_mcp.testing.fake_flipper import FakeFlipper
-from tests.conftest import ble_threads
+from flipper_zero_mcp.toolsets import ToolPolicy
+from tests.conftest import ble_threads, needs_bluetooth
 from tests.test_server import Factory, _crash_and_come_back, assert_screen, call_ok, text_of
+
+pytestmark = needs_bluetooth
 
 #: The USB fake's radio_ble_mac is 80E1261234AB: this is the same Flipper over Bluetooth.
 ADDRESS = "80:E1:26:12:34:AB"
@@ -149,8 +152,11 @@ async def test_ble_tools_are_listed(usb_server: Any) -> None:
     assert tools["flipper_ble_pair"].input_schema["required"] == ["address"]
     unpair = tools["flipper_ble_unpair"].annotations
     assert unpair is not None and unpair.destructive_hint is True
-    instructions = usb_server.instructions or ""
-    assert "Bluetooth" in instructions and "flipper_ble_pair" in instructions and "FLIPPER_ZERO_TRANSPORT" in instructions
+    assert "bluetooth" in (usb_server.instructions or "")
+    from flipper_zero_mcp.guide import guide_text
+
+    guide = guide_text("bluetooth")
+    assert "flipper_ble_pair" in guide and "FLIPPER_ZERO_TRANSPORT" in guide
 
 
 # ------------------------------------------------------------------------------------------------
@@ -343,6 +349,16 @@ async def test_no_app_before_a_bluetooth_drop_leaves_the_reboot_unknown(
         status = payload(await call_ok(client, "flipper_status"))
     reconnect = status["last_reconnect"]
     assert reconnect["rebooted"] is None and "app_before" not in reconnect
+
+
+@pytest.mark.anyio
+async def test_a_reboot_that_cuts_its_own_write_short_is_a_success(ble_server: Any, periph: FakeBlePeripheral) -> None:
+    """Seen on a device: the Flipper rebooted before it acknowledged the write, and the tool reported an error."""
+    async with Client(ble_server) as client:
+        await call_ok(client, "device_info")
+        periph.lose_next_write_response = "Flipper rebooted"
+        assert "requested" in text_of(await call_ok(client, "reboot", {"confirm": True}))
+        await call_ok(client, "device_info")
 
 
 @pytest.mark.anyio
@@ -1032,6 +1048,26 @@ async def test_heavy_app_blind_exit_then_screen_and_files(ble_server: Any, perip
 
 
 @pytest.mark.anyio
+async def test_no_tx_still_lets_a_heavy_app_be_left_blindly(
+    monkeypatch: pytest.MonkeyPatch, fake: FakeFlipper, fble: FakeBle, periph: FakeBlePeripheral
+) -> None:
+    """FLIPPER_ZERO_NO_TX refuses keys it cannot check, except the one documented way out."""
+    monkeypatch.setenv("FLIPPER_ZERO_TRANSPORT", "ble")
+    monkeypatch.setenv("FLIPPER_ZERO_BLE_ADDRESS", ADDRESS)
+    server = create_server(device_factory=Factory(fake), ble=fble.backend(), policy=ToolPolicy(no_tx=True))
+    periph.flipper.fork = periph.flipper.ui.fork = "Momentum"
+    periph.flipper.ui.confirm_app_exit = True
+    async with Client(server) as client:
+        await call_ok(client, "app_start", {"name": "Sub-GHz", "screenshot": False})
+        _left_alone(server)
+        starts = _count_stream_starts(periph)
+        refused = await client.call_tool("navigate", {"steps": "left", "screenshot": False, "confirm": True})
+        assert refused.is_error and periph.flipper.running_app == "Sub-GHz"
+        await call_ok(client, "navigate", {"steps": "back left back", "screenshot": False, "confirm": True})
+        assert starts[0] == 0 and periph.flipper.running_app is None
+
+
+@pytest.mark.anyio
 async def test_heavy_app_guard_arms_on_a_blind_step_after_the_pause(
     ble_server: Any, periph: FakeBlePeripheral
 ) -> None:
@@ -1078,6 +1114,19 @@ async def test_heavy_app_guard_survives_a_bluetooth_reconnect(ble_server: Any, p
         refused = await client.call_tool("storage_list", {"path": "/ext"})
         assert refused.is_error and "Refused over Bluetooth" in text_of(refused)
         assert starts[0] == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("how", ["flipper_connect", "flipper_disconnect"])
+async def test_heavy_app_guard_survives_a_deliberate_reopen(how: str, ble_server: Any, periph: FakeBlePeripheral) -> None:
+    """Closing the link does not close the app, and Bluetooth cannot tell its name again."""
+    async with Client(ble_server) as client:
+        await call_ok(client, "app_start", {"name": "Sub-GHz", "screenshot": False})
+        await call_ok(client, how, {})
+        assert periph.flipper.running_app == "Sub-GHz"
+        _left_alone(ble_server)
+        refused = await client.call_tool("screen_capture", {"ascii": False})
+        assert refused.is_error and "while Sub-GHz runs" in text_of(refused)
 
 
 @pytest.mark.anyio

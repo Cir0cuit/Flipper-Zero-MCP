@@ -17,7 +17,14 @@ import pytest
 import serial
 
 from flipper_zero_mcp import transport as transport_mod
-from flipper_zero_mcp.errors import FlipperDisconnected, FlipperError, FlipperNotFound, FlipperTimeout, RpcError
+from flipper_zero_mcp.errors import (
+    FlipperCancelled,
+    FlipperDisconnected,
+    FlipperError,
+    FlipperNotFound,
+    FlipperTimeout,
+    RpcError,
+)
 from flipper_zero_mcp.framing import StreamDecoder, frame_message
 from flipper_zero_mcp.proto import flipper_pb2
 from flipper_zero_mcp.transport import (
@@ -46,6 +53,7 @@ class ScriptedFlipper:
         split_reads: bool = False,
         stop_never_prompts: bool = False,
         silent: bool = False,
+        rpc_refusal_delay: float | None = None,
     ) -> None:
         self.timeout = 0.02
         self.is_open = True
@@ -53,6 +61,9 @@ class ScriptedFlipper:
         self.split_reads = split_reads
         self.stop_never_prompts = stop_never_prompts
         self.silent = silent
+        #: Seconds after which ``start_rpc_session`` prints "Session start error" (None: it works).
+        self.rpc_refusal_delay = rpc_refusal_delay
+        self._ctrl_c_needed = 0
         self._dtr = True
         self._out = bytearray()
         self._cond = threading.Condition()
@@ -187,6 +198,10 @@ class ScriptedFlipper:
         if mode == "wedged":
             return
         if mode == "busy":
+            if b == 0x03 and self._ctrl_c_needed > 1:
+                self._ctrl_c_needed -= 1
+                self._emit(b"next replay")
+                return
             if b == 0x03:
                 self._streaming = False
                 self._mode = "cli"
@@ -213,6 +228,16 @@ class ScriptedFlipper:
             self._out[-2:] = b""
             self._emit(CLI_PROMPT)
             return
+        if cmd == "start_rpc_session" and self.rpc_refusal_delay is not None:
+            self._mode = "off"
+
+            def refuse() -> None:
+                with self._cond:
+                    self._emit(b"Session start error\r\n" + CLI_PROMPT)
+                    self._mode = "cli"
+
+            threading.Timer(self.rpc_refusal_delay, refuse).start()
+            return
         if cmd == "start_rpc_session":
             self._mode = "rpc"
             self.rpc_sessions += 1
@@ -228,6 +253,15 @@ class ScriptedFlipper:
             self._mode = "busy"
             self._streaming = True
             self._next_log = 0.0
+            return
+        elif cmd == "flood":
+            self._emit(b"HEAD" + b"x" * 100_000 + b"TAIL")
+            self._mode = "busy"
+            return
+        elif cmd == "replays":
+            self._emit(b"replay")
+            self._mode = "busy"
+            self._ctrl_c_needed = 3
             return
         elif cmd == "hang":
             self._emit(b"working")
@@ -508,6 +542,14 @@ def test_cli_empty_command(tr: FlipperTransport) -> None:
     assert tr.cli("uptime") == "Uptime: 0h1m2s"
 
 
+def test_cli_command_of_spaces_is_an_empty_line(tr: FlipperTransport, dbl: ScriptedFlipper) -> None:
+    """Regression: the shell does not answer it with CR LF, so the call ran into its timeout."""
+    started = time.monotonic()
+    assert tr.cli("   ", timeout=3) == ""
+    assert time.monotonic() - started < 1 and dbl.writes[-1] == b"\r"
+    assert tr.cli("  uptime ") == "Uptime: 0h1m2s"
+
+
 @pytest.mark.parametrize("bad", ["a\rb", "a\nb", "a\x03", "pow\t off", "po\u00e9wer off", "info\x7f", "\x1b[A"])
 def test_cli_rejects_control_chars(tr: FlipperTransport, dbl: ScriptedFlipper, bad: str) -> None:
     """TAB completes command names and bytes >= 0x7F are dropped by the firmware line editor."""
@@ -555,6 +597,32 @@ def test_cli_timeout_sends_ctrl_c(tr: FlipperTransport, dbl: ScriptedFlipper) ->
         tr.cli("hang", timeout=0.3)
     assert "working" in str(ei.value)
     assert dbl.writes[-1] == b"\x03"
+    assert tr.cli("uptime") == "Uptime: 0h1m2s"
+
+
+def test_cli_timeout_clips_the_partial_output(tr: FlipperTransport) -> None:
+    """Regression: `storage tree /ext` that timed out put everything received into the error."""
+    with pytest.raises(FlipperTimeout) as ei:
+        tr.cli("flood", timeout=0.4)
+    text = str(ei.value)
+    assert len(text) < 8500
+    assert "HEAD" in text and text.endswith("TAIL") and "characters omitted" in text
+    assert len(ei.value.partial_output) == 100_008
+
+
+def test_cli_cancel_clips_the_partial_output(tr: FlipperTransport) -> None:
+    tr.cancel_event = threading.Event()
+    threading.Timer(0.3, tr.cancel_event.set).start()
+    with pytest.raises(FlipperCancelled) as ei:
+        tr.cli("flood", timeout=5)
+    assert len(str(ei.value)) < 8500 and str(ei.value).endswith("TAIL")
+
+
+def test_cli_stops_a_command_that_needs_several_ctrl_c(tr: FlipperTransport, dbl: ScriptedFlipper) -> None:
+    """`subghz tx_from_file` of a RAW file spends one Ctrl+C on the current replay, then goes on."""
+    with pytest.raises(FlipperTimeout):
+        tr.cli("replays", timeout=0.2)
+    assert dbl.opens == 1  # stopped without resetting the port
     assert tr.cli("uptime") == "Uptime: 0h1m2s"
 
 
@@ -751,6 +819,39 @@ def test_rpc_hooks_and_switching(tr: FlipperTransport, dbl: ScriptedFlipper) -> 
     assert tr.mode is Mode.CLI
     assert tr.request(ping(b"again"))[0].system_ping_response.data == b"again"
     assert calls == ["start", "stop", "start"] and dbl.rpc_sessions == 2
+
+
+@pytest.mark.parametrize("delay", [0.005, 0.3])
+def test_late_refusal_of_the_rpc_session(delay: float) -> None:
+    """Regression: "Session start error" that came after the echo was taken for a running session;
+    requests were typed into the shell and timed out."""
+    dbl = ScriptedFlipper(rpc_refusal_delay=delay)
+    t = make_transport(dbl, default_timeout=5.0)
+    t.open()
+    try:
+        started = time.monotonic()
+        with pytest.raises(FlipperError, match="refused to start an RPC session.*unlock"):
+            t.request(ping())
+        assert time.monotonic() - started < 2
+        dbl.rpc_refusal_delay = None  # unlocked meanwhile
+        assert t.request(ping())[0].system_ping_response.data == b"hi"
+    finally:
+        t.close()
+
+
+def test_late_refusal_seen_by_a_start_hook_reaches_the_caller() -> None:
+    """The hooks' own errors are only logged, so the refusal must be raised after them."""
+    dbl = ScriptedFlipper(rpc_refusal_delay=0.3)
+    t = make_transport(dbl, default_timeout=5.0)
+    t.open()
+    try:
+        t.add_rpc_hooks(on_start=lambda: t.request(ping()) and None)
+        with pytest.raises(FlipperError, match="Session start error"):
+            t.ensure_rpc()
+        assert t.mode is Mode.CLI
+        assert t.cli("uptime") == "Uptime: 0h1m2s"
+    finally:
+        t.close()
 
 
 def test_ensure_cli_fallback_reopen() -> None:

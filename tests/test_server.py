@@ -7,11 +7,13 @@ so every tool runs end-to-end through transport, RPC framing and the fake firmwa
 from __future__ import annotations
 
 import base64
+import json
 import os
 import sys
 import threading
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +23,10 @@ from mcp.types import CallToolResult, ImageContent, TextContent
 
 from flipper_zero_mcp.device import FlipperDevice
 from flipper_zero_mcp.errors import FlipperError, FlipperNotFound
+from flipper_zero_mcp.screen import ScreenFrame, encode_frame
+from flipper_zero_mcp.screen_text import read_screen, render_text
 from flipper_zero_mcp.server import NavAction, create_server, parse_navigation
+from flipper_zero_mcp.testing.draw import draw_hex_keypad, draw_lines
 from tests.fake_flipper import MENU_ITEMS, FakeFlipper
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -105,6 +110,11 @@ def server(factory: Factory) -> Iterator[Any]:
 def text_of(result: CallToolResult) -> str:
     """Concatenated text blocks of a tool result."""
     return "\n".join(c.text for c in result.content if isinstance(c, TextContent))
+
+
+def json_of(result: CallToolResult) -> Any:
+    """The JSON result of a tool (how it is spaced depends on the mcp version)."""
+    return json.loads(text_of(result))
 
 
 def assert_screen(result: CallToolResult) -> str:
@@ -223,7 +233,7 @@ async def test_status_without_device_reports_not_connected() -> None:
 
     async with Client(create_server(device_factory=missing)) as client:
         result = await call_ok(client, "flipper_status")
-        assert "\"connected\": false" in text_of(result)
+        assert json_of(result)["connected"] is False
         result = await client.call_tool("device_info", {})
         assert result.is_error
         assert "No Flipper Zero found" in text_of(result)
@@ -233,10 +243,8 @@ async def test_status_without_device_reports_not_connected() -> None:
 async def test_status_with_device(server: Any, fake: FakeFlipper) -> None:
     fake.running_app = "NFC"
     async with Client(server) as client:
-        text = text_of(await call_ok(client, "flipper_status"))
-    assert '"app_name": "NFC"' in text
-    assert '"battery_percent": 87' in text
-    assert '"locked": false' in text
+        status = json_of(await call_ok(client, "flipper_status"))
+    assert (status["app_name"], status["battery_percent"], status["locked"]) == ("NFC", 87, False)
 
 
 @pytest.mark.anyio
@@ -247,8 +255,8 @@ async def test_status_reports_a_crash_screen_seen_over_usb(server: Any, fake: Fa
         assert "last_crash" not in text_of(await call_ok(client, "flipper_status"))
         fake.show_frame(_reference("crash_out_of_memory_2").data)
         await call_ok(client, "screen_capture", {"ascii": False})
-        text = text_of(await call_ok(client, "flipper_status"))
-    assert '"reason_text": "out of memory"' in text and '"seen_at"' in text
+        crash = json_of(await call_ok(client, "flipper_status"))["last_crash"]
+    assert crash["reason_text"] == "out of memory" and crash["seen_at"]
 
 
 @pytest.mark.anyio
@@ -258,8 +266,8 @@ async def test_status_reads_the_reason_from_a_crash_screen(server: Any, fake: Fa
     async with Client(server) as client:
         fake.show_frame(_crash_frame("furi_check failed").data)
         await call_ok(client, "screen_capture", {"ascii": False})
-        text = text_of(await call_ok(client, "flipper_status"))
-    assert '"reason_text": "furi_check failed"' in text
+        crash = json_of(await call_ok(client, "flipper_status"))["last_crash"]
+    assert crash["reason_text"] == "furi_check failed"
 
 
 @pytest.mark.anyio
@@ -310,15 +318,14 @@ async def test_disconnect_error_is_actionable(server: Any, fake: FakeFlipper, mo
 @pytest.mark.anyio
 async def test_screen_capture_returns_png_and_ascii(server: Any) -> None:
     async with Client(server) as client:
-        text = assert_screen(await client.call_tool("screen_capture", {"scale": 2}))
-        status, _, art = text.partition("\n")
-        assert "128x64" in status
-        lines = art.split("\n")
-        assert len(lines) == 32 and all(len(line) == 128 for line in lines)
-        assert any(ch in art for ch in "▀▄█")
+        text = assert_screen(await client.call_tool("screen_capture", {"scale": 2, "ascii": True}))
+        lines = text.split("\n")
+        assert "128x64" in lines[0] and "Fakey" in lines
+        art = lines[-32:]
+        assert all(len(line) == 128 for line in art) and any(ch in "".join(art) for ch in "▀▄█")
 
         result = await call_ok(client, "screen_capture", {"ascii": False, "fresh": True})
-        assert "\n" not in text_of(result)
+        assert "Fakey" in text_of(result) and "█" not in text_of(result)
         from PIL import Image as PILImage
         import io
 
@@ -461,7 +468,7 @@ async def test_storage_write_read_round_trip(server: Any, fake: FakeFlipper) -> 
     content = "Filetype: Test\nVersion: 1\n" + "x" * 1500 + "\n"
     async with Client(server) as client:
         result = await call_ok(client, "storage_write", {"path": "/ext/test.txt", "content": content})
-        assert '"bytes_written": %d' % len(content) in text_of(result)
+        assert json_of(result)["bytes_written"] == len(content)
         assert fake.fs["/ext/test.txt"] == content.encode()
 
         read = await call_ok(client, "storage_read", {"path": "/ext/test.txt"})
@@ -472,7 +479,8 @@ async def test_storage_write_read_round_trip(server: Any, fake: FakeFlipper) -> 
 
         partial = (await call_ok(client, "storage_read", {"path": "/ext/test.txt", "max_bytes": 10})).structured_content
         assert partial == {
-            "path": "/ext/test.txt", "bytes": 10, "truncated": True, "encoding": "text", "content": content[:10]
+            "path": "/ext/test.txt", "bytes": 10, "truncated": True, "encoding": "text", "content": content[:10],
+            "next_offset": 10,
         }
 
         refused = await client.call_tool("storage_write", {"path": "/ext/test.txt", "content": "new"})
@@ -922,12 +930,15 @@ async def test_app_start_status_exit(server: Any, fake: FakeFlipper) -> None:
         assert fake.running_app is None
         assert fake.ui.screen == "desktop"
 
-        unknown = await client.call_tool("app_start", {"name": "sub-ghz"})
+        unknown = await client.call_tool("app_start", {"name": "clock"})
         assert unknown.is_error and "case-sensitive" in text_of(unknown)
+        # Stock apps are found in any spelling.
+        assert_screen(await client.call_tool("app_start", {"name": "sub-ghz"}))
+        assert fake.running_app == "Sub-GHz"
 
 
 @pytest.mark.anyio
-async def test_rpc_app_flow(server: Any, fake: FakeFlipper) -> None:
+async def test_rpc_app_flow(server: Any, fake: FakeFlipper, monkeypatch: pytest.MonkeyPatch) -> None:
     fake.fs["/ext/subghz/test.sub"] = b"Filetype: Flipper SubGhz Key File\n"
     async with Client(server) as client:
         assert_screen(await client.call_tool("app_start", {"name": "Sub-GHz", "args": "RPC"}))
@@ -938,9 +949,14 @@ async def test_rpc_app_flow(server: Any, fake: FakeFlipper) -> None:
         refused = await client.call_tool("app_button_press", {"args": "Send"})
         assert refused.is_error and "confirm=true" in text_of(refused)
         assert fake.ui.app_button is None
+        pressed: list[str | None] = []
+        press = FlipperDevice.app_button_press
+        monkeypatch.setattr(
+            FlipperDevice, "app_button_press", lambda dev, *a: (press(dev, *a), pressed.append(fake.ui.app_button))[0]
+        )
         await call_ok(client, "app_button_press", {"args": "Send", "confirm": True})
-        assert fake.ui.app_button == "Send"
-        await call_ok(client, "app_button_release")
+        assert pressed == ["Send"] and fake.ui.app_button is None  # pressed, and let go again
+        await call_ok(client, "app_button_release")  # nothing pressed: harmless
         assert_screen(await client.call_tool("app_exit", {}))
         assert fake.running_app is None
 
@@ -1036,7 +1052,7 @@ async def test_stdio_subprocess_starts_without_flipper(tmp_path: Path) -> None:
         assert DESIGN_TOOLS <= names
         status = await client.call_tool("flipper_status", {})
         assert not status.is_error
-        assert '"connected": false' in text_of(status)
+        assert json_of(status)["connected"] is False
         result = await client.call_tool("screen_capture", {})
         assert result.is_error
 
@@ -1054,8 +1070,7 @@ async def test_status_tools_do_not_kill_rpc_mode_app(server: Any, fake: FakeFlip
         history = len(fake.cli_history)
         status = (await call_ok(client, "app_status")).structured_content or {}
         assert status == {"app_running": True, "app_name": "Sub-GHz", "rpc_app_state": "started"}
-        overview = text_of(await call_ok(client, "flipper_status"))
-        assert '"app_name": "Sub-GHz"' in overview
+        assert json_of(await call_ok(client, "flipper_status"))["app_name"] == "Sub-GHz"
         assert len(fake.cli_history) == history  # no CLI round-trip
         assert fake.ui.rpc_app and fake.running_app == "Sub-GHz"
 
@@ -1315,7 +1330,7 @@ async def test_type_text_uses_momentum_keyboard_for_prefilled_name(momentum: Fak
         result = await call_ok(
             client, "type_text", {"text": "Remote_A", "clear_existing": 45, "screenshot": False}
         )
-        assert "momentum keyboard" in text_of(result)
+        assert "Typed and saved 'Remote_A'" in text_of(result)
     assert momentum.ui.entered_text == "Remote_A"
 
 
@@ -1324,7 +1339,7 @@ async def test_type_text_layout_override(server: Any, fake: FakeFlipper) -> None
     async with Client(server) as client:
         await call_ok(client, "navigate", {"steps": "ok up ok", "screenshot": False})
         result = await call_ok(client, "type_text", {"text": "Ab", "layout": "stock", "screenshot": False})
-        assert "stock keyboard" in text_of(result)
+        assert "Typed and saved 'Ab'" in text_of(result)  # recognised on the screen, so not typed blindly
         bad = await client.call_tool("type_text", {"text": "Ab", "layout": "qwertz"})
         assert bad.is_error
     assert fake.ui.entered_text == "Ab"
@@ -1401,6 +1416,7 @@ async def test_subghz_tx_file(server: Any, fake: FakeFlipper) -> None:
     async with Client(server) as client:
         refused = await client.call_tool("subghz_tx_file", {"path": "/ext/subghz/b.sub"})
         assert refused.is_error and "confirm=true" in text_of(refused)
+        assert "Princeton at 433.92 MHz, 10 repeats" in text_of(refused)  # what the user is asked about
         assert fake.subghz_tx == []
 
         result = (
@@ -1419,7 +1435,7 @@ async def test_subghz_tx_file(server: Any, fake: FakeFlipper) -> None:
         assert missing["sent"] is False and "Error open file" in missing["output"]
 
         spaced = await client.call_tool("subghz_tx_file", {"path": "/ext/subghz/a b.sub", "confirm": True})
-        assert spaced.is_error and "spaces" in text_of(spaced)
+        assert spaced.is_error and "is not a file on the Flipper" in text_of(spaced)
         too_many = await client.call_tool("subghz_tx_file", {"path": "/ext/subghz/b.sub", "repeat": 0, "confirm": True})
         assert too_many.is_error
 
@@ -1531,8 +1547,8 @@ def test_subghz_tx_file_restores_the_file_when_sending_times_out() -> None:
     momentum._emit_text = no_prompt  # type: ignore[method-assign]
     dev = FlipperDevice.open("fake", serial_factory=lambda _port: momentum)
     try:
-        with pytest.raises(FlipperError):
-            dev.subghz_tx_file("/ext/subghz/d.sub", timeout=1.0)
+        result = dev.subghz_tx_file("/ext/subghz/d.sub", timeout=1.0)
+        assert result["interrupted"] is True and result["sent"] is True  # it was on the air
         assert momentum.fs["/ext/subghz/d.sub"] == PRINCETON_D
     finally:
         dev.close()
@@ -1656,10 +1672,56 @@ async def test_type_hex_validates_before_pressing(server: Any, fake: FakeFlipper
     async with Client(server) as client:
         bad = await client.call_tool("type_hex", {"hex": "12 3"})
         assert bad.is_error and "whole number of bytes" in text_of(bad)
+        away = await client.call_tool("type_hex", {"hex": "00"})
+        assert away.is_error and "No hex keypad is visible" in text_of(away)
         assert fake.received_inputs == []
+        fake.show_frame(encode_frame(draw_hex_keypad("0")))
         out = await call_ok(client, "type_hex", {"hex": "00", "save": False, "screenshot": False})
         assert "Typed 00" in text_of(out)
     assert len(fake.received_inputs) > 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("size", "refused"), [(5, True), (6, False), (8, False)])
+async def test_type_hex_refuses_more_bytes_than_the_field_holds(
+    server: Any, fake: FakeFlipper, size: int, refused: bool
+) -> None:
+    """Regression: the sixth byte for a five-byte field replaced the fifth, and the tool reported success."""
+    fake.show_frame(encode_frame(draw_hex_keypad("0", data=bytes(size))))
+    async with Client(server) as client:
+        out = await client.call_tool("type_hex", {"hex": "12 34 56 78 90 AB", "save": False, "screenshot": False})
+    assert out.is_error is refused
+    assert ("The field holds 5 bytes, but 6 were given" in text_of(out)) is refused
+    assert (fake.received_inputs == []) is refused
+
+
+@pytest.mark.anyio
+async def test_a_lone_digit_between_pictures_is_not_text(
+    server: Any, fake: FakeFlipper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: the desktop came back as the text "[6]", a digit of the battery level."""
+    found = read_screen(ScreenFrame(encode_frame(draw_lines(["6"]))))
+    assert render_text(found.lines) == "6"
+    async with Client(server) as client:
+        for coverage, shown in ((0.01, False), (0.9, True)):
+            screen = replace(found, coverage=coverage)
+            monkeypatch.setattr("flipper_zero_mcp.server.read_screen", lambda _frame, screen=screen: screen)
+            assert ("Text (>" in text_of(await call_ok(client, "screen_capture", {"ascii": False}))) is shown
+
+
+@pytest.mark.anyio
+async def test_status_reads_the_fixed_device_information_once(
+    server: Any, fake: FakeFlipper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: every flipper_status read all device information again, about 5 s over Bluetooth."""
+    calls: list[int] = []
+    read = FlipperDevice.device_info
+    monkeypatch.setattr(FlipperDevice, "device_info", lambda dev: calls.append(1) or read(dev))
+    async with Client(server) as client:
+        first = json_of(await call_ok(client, "flipper_status"))
+        second = json_of(await call_ok(client, "flipper_status"))
+    assert first["name"] == second["name"] and first["name"]
+    assert len(calls) == 1
 
 
 @pytest.mark.anyio
@@ -1740,6 +1802,43 @@ async def test_app_exit_falls_back_to_held_back_for_game_apps(server: Any, fake:
         text = assert_screen(await client.call_tool("app_exit", {}))
         assert "held taps" in text and "no app running" in text
         assert fake.running_app is None
+
+
+@pytest.mark.anyio
+async def test_5v_output_on_usb_power_is_not_reported_as_on(server: Any, fake: FakeFlipper) -> None:
+    """The power service of the firmware waits until USB is unplugged (power.c)."""
+    fake._rpc_gpio_set_otg_mode = fake._reply  # type: ignore[method-assign]
+    async with Client(server) as client:
+        result = json_of(await call_ok(client, "gpio_otg", {"on": True, "confirm": True}))
+        assert result["otg_5v"] is False and "cable is unplugged" in result["note"]
+        assert "note" not in json_of(await call_ok(client, "gpio_otg", {"on": False, "confirm": True}))
+
+
+@pytest.mark.anyio
+async def test_rpc_start_does_not_wait_for_a_screen(server: Any, fake: FakeFlipper) -> None:
+    async with Client(server) as client:
+        text = assert_screen(await client.call_tool("app_start", {"name": "Infrared", "args": "RPC"}))
+        assert "RPC mode" in text and "did not appear" not in text
+
+
+@pytest.mark.anyio
+async def test_app_exit_holds_back_for_apps_that_ask_for_it(server: Any, fake: FakeFlipper) -> None:
+    """Bluetooth Remote: "Hold to exit" leads to a menu, and that one closes with a short BACK."""
+    menu = False
+
+    def remote(key: str, kind: str) -> None:
+        nonlocal menu
+        if key == "back" and menu and kind == "short":
+            fake.ui.exit_app()
+        elif key == "back" and not menu and kind == "long":
+            menu = True
+            fake.show_frame(encode_frame(draw_lines(["> Keynote", "  Keyboard"], menu=True)))
+
+    fake.ui._input_app = remote  # type: ignore[method-assign]
+    async with Client(server) as client:
+        await call_ok(client, "app_start", {"name": "Sub-GHz", "screenshot": False})
+        text = assert_screen(await client.call_tool("app_exit", {}))
+        assert "no app running" in text and "held down" in text and fake.running_app is None
 
 
 @pytest.mark.anyio
@@ -1954,51 +2053,53 @@ async def test_press_button_never_retries_ok_on_a_send_softkey(server: Any, fake
         await call_ok(client, "app_start", {"name": "NFC", "screenshot": False})  # not recognised by name
         await call_ok(client, "navigate", {"steps": "ok ok", "screenshot": False})
         fake.ui.game_app = True
-        result = await call_ok(client, "press_button", {"key": "ok", "confirm": True, "screenshot": False})
-        assert "not retried" in text_of(result) and "'Send' softkey" in text_of(result)
+        fake.received_inputs.clear()
+        await call_ok(client, "press_button", {"key": "ok", "confirm": True, "screenshot": False})
+        assert len(fake.received_inputs) == 3
     assert fake.ui.transmissions == 1
 
 
-def test_instructions_warn_about_the_send_softkey() -> None:
+def _guide(topic: str) -> str:
+    from flipper_zero_mcp.guide import guide_text
+
+    return " ".join(guide_text(topic).split())
+
+
+def test_the_agent_is_told_about_the_send_softkey() -> None:
     from flipper_zero_mcp.server import INSTRUCTIONS
 
-    assert '"Send" softkey transmits' in INSTRUCTIONS and "/ext/subghz/RAW_.sub" in INSTRUCTIONS
+    assert 'OK transmits on any screen with a "Send" softkey' in INSTRUCTIONS
+    assert "/ext/subghz/RAW_.sub" in _guide("screen")
 
 
-def test_instructions_carry_the_sub_ghz_capture_method() -> None:
-    from flipper_zero_mcp.server import INSTRUCTIONS
-
-    text = " ".join(INSTRUCTIONS.split())
+def test_the_guide_carries_the_sub_ghz_capture_method() -> None:
+    text = _guide("subghz")
     for phrase in (
         "Frequency Analyzer for 5-15 min",
         "not wide hopping",
         "Hopper_frequency list in /ext/subghz/assets/setting_user",
         "subghz_identify",
-        "FM476 also covers FM238",
-        "share last_subghz.settings",
-        "Restart the Sub-GHz app after changing Radio Settings",
+        "FM476 preset also covers FM238",
+        "share /ext/subghz/assets/last_subghz.settings",
+        "restart it after changing Radio Settings",
     ):
         assert phrase in text, phrase
 
 
-def test_instructions_do_not_claim_rtl_433_is_installed() -> None:
-    from flipper_zero_mcp.server import INSTRUCTIONS
-
-    text = " ".join(INSTRUCTIONS.split())
-    assert "rtl_433 (installed on this computer)" not in text
-    assert "rtl_433 is a separate program that has to be installed on this computer" in text
-    assert "without it the tool's error says where to get it" in text
+def test_the_guide_does_not_claim_rtl_433_is_installed() -> None:
+    text = _guide("subghz")
+    assert "a separate program on this computer (without it the tool's error says where to get it)" in text
 
 
 @pytest.mark.anyio
 async def test_screen_tools_can_leave_out_the_text_rendering(server: Any, fake: FakeFlipper) -> None:
     def full(result: CallToolResult) -> None:
         text = assert_screen(result)
-        assert "\n" in text and len(text) > 4000  # the 128x32 rendering by default
+        assert "\n" in text and len(text) > 4000  # with the 128x32 rendering
 
     def short(result: CallToolResult) -> None:
         text = assert_screen(result)
-        assert "\n" not in text and len(text) < 300, text
+        assert "█" not in text and len(text) < 500, text
 
     async with Client(server) as client:
         for name, args in [
@@ -2006,10 +2107,11 @@ async def test_screen_tools_can_leave_out_the_text_rendering(server: Any, fake: 
             ("press_button", {"key": "left"}),
             ("wait_for_screen_change", {"timeout_s": 0.2}),
         ]:
-            full(await client.call_tool(name, args))
+            full(await client.call_tool(name, {**args, "ascii": True}))
+            short(await client.call_tool(name, args))  # the words are enough by default
             short(await client.call_tool(name, {**args, "ascii": False}))
-        full(await client.call_tool("app_start", {"name": "NFC"}))
-        full(await client.call_tool("app_exit", {}))
+        full(await client.call_tool("app_start", {"name": "NFC", "ascii": True}))
+        full(await client.call_tool("app_exit", {"ascii": True}))
         short(await client.call_tool("app_start", {"name": "NFC", "ascii": False}))
         short(await client.call_tool("app_exit", {"ascii": False}))
 
@@ -2257,10 +2359,16 @@ async def test_arrows_are_checked_once_per_run_of_arrows(
     monkeypatch.setattr(srv, "_check_arrow_send", counting)
     async with Client(create_server(device_factory=Factory(momentum))) as client:
         await call_ok(client, "navigate", {"steps": "ok down*4 up back ok down down", "screenshot": False})
-        assert calls == ["down", "down"]  # first arrow, and the first after BACK + OK
+        # The first arrow, the one after it (no app is known to run, and on the desktop an arrow can
+        # be a shortcut that opens a saved key), and the same after BACK + OK.
+        assert calls == ["down"] * 4
         calls.clear()
         await call_ok(client, "press_button", {"key": "down", "count": 3, "screenshot": False})
-        assert calls == []  # press_button's own screenshot showed no Send screen
+        assert calls == ["down"]  # press_button's own screenshot covered the first arrow
+        await call_ok(client, "app_start", {"name": "Sub-GHz", "screenshot": False})
+        calls.clear()
+        await call_ok(client, "navigate", {"steps": "down*5", "screenshot": False})
+        assert calls == ["down"]  # in an app arrows only scroll
 
 
 @pytest.mark.anyio
@@ -2298,8 +2406,9 @@ async def test_ok_refused_in_the_infrared_app(server: Any, fake: FakeFlipper) ->
         await call_ok(client, "navigate", {"steps": "up left right", "screenshot": False})
         await call_ok(client, "navigate", {"steps": "ok", "confirm": True, "screenshot": False})
         fake.ui.game_app = True  # a short press changes nothing: a retry would be due
-        result = await call_ok(client, "press_button", {"key": "ok", "confirm": True, "screenshot": False})
-        assert "not retried" in text_of(result) and "Infrared" in text_of(result)
+        fake.received_inputs.clear()
+        await call_ok(client, "press_button", {"key": "ok", "confirm": True, "screenshot": False})
+        assert len(fake.received_inputs) == 3  # one press: the user agreed to one signal
         fake.ui.game_app = False
         await call_ok(client, "app_exit", {})
         await call_ok(client, "press_button", {"key": "ok", "screenshot": False})  # desktop: allowed
@@ -2316,20 +2425,18 @@ async def test_ok_refused_in_infrared_opened_from_the_menu(server: Any, fake: Fa
     assert fake.running_app == "Infrared"
 
 
-def test_instructions_say_infrared_buttons_have_no_send_label() -> None:
+def test_the_agent_is_told_infrared_buttons_have_no_send_label() -> None:
     from flipper_zero_mcp.server import INSTRUCTIONS
 
-    text = " ".join(INSTRUCTIONS.split())
-    assert "Infrared Learn result" in text and 'sends at once with no "Send" label' in text
-    assert "Infrared signals" not in text
+    assert "on a remote's button in the Infrared app (no \"Send\" label there)" in INSTRUCTIONS
+    assert 'sends at once, with no "Send" label' in _guide("infrared")
+    assert "Infrared Learn result" in _guide("screen")
 
 
-def test_instructions_say_navigate_ok_steps_look_at_the_screen() -> None:
-    from flipper_zero_mcp.server import INSTRUCTIONS
-
-    text = " ".join(INSTRUCTIONS.split())
-    assert "every OK step of navigate even with screenshot=false" in text
-    assert "BACK steps never start the stream" in text
+def test_the_guide_says_navigate_ok_steps_look_at_the_screen() -> None:
+    text = _guide("bluetooth")
+    assert "every OK step of navigate, even with screenshot=false" in text
+    assert "BACK steps never do" in text
     assert "navigate('back left back', screenshot=false, confirm=true)" in text
     assert "allow_while_app_running=true" in text and "FLIPPER_ZERO_HEAVY_APPS" in text
 

@@ -12,13 +12,15 @@ import time
 from typing import Any
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
 from flipper_zero_mcp.device import UNKNOWN_APP, FlipperDevice
+from flipper_zero_mcp.errors import FlipperCancelled, FlipperNotPaired, FlipperRpcLocked, FlipperUnsupported, RpcError
 from flipper_zero_mcp.screen import frame_diff
-from flipper_zero_mcp.errors import FlipperCancelled, FlipperNotPaired, FlipperUnsupported, RpcError
+from flipper_zero_mcp.server import BleBackend, DeviceManager
 from flipper_zero_mcp.testing.fake_ble import FakeBlePeripheral
 from flipper_zero_mcp.testing.fake_flipper import FakeFlipper
-from tests.conftest import ble_threads
+from tests.conftest import ble_threads, needs_bluetooth
 
 
 @pytest.fixture(params=["usb", "ble"])
@@ -129,6 +131,81 @@ def test_open_ble_not_paired_leaves_nothing_behind() -> None:
         assert ble_threads() == []
     finally:
         p.shutdown()
+
+
+def test_pin_lock_and_unlock_start_a_session_with_fresh_state() -> None:
+    # Momentum: the session, its subscriptions and its RPC-mode app end with the lock.
+    p = FakeBlePeripheral(rpc_while_locked=False)
+    dev = FlipperDevice.open_ble(p.address, client_factory=p.client_factory)
+    try:
+        dev.app_start("Infrared", "RPC")
+        assert dev.rpc_app_active
+        p.pin_lock()
+        with pytest.raises(FlipperRpcLocked):
+            dev.ping()
+        p.pin_unlock()
+        dev.transport.open()
+        assert dev.ping() and not dev.rpc_app_active
+        p.flipper.locked = True
+        deadline = time.monotonic() + 2
+        while not dev.locked and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert dev.locked  # the lock state is broadcast again
+    finally:
+        dev.close()
+        p.shutdown()
+    assert ble_threads() == []
+
+
+@needs_bluetooth
+@pytest.mark.anyio
+async def test_server_reports_a_pin_lock_without_retrying() -> None:
+    p = FakeBlePeripheral(rpc_while_locked=False)
+    backend = BleBackend(
+        open=lambda a: FlipperDevice.open_ble(a, client_factory=p.client_factory, rpc_ready_timeout=0.5)
+    )
+    manager = DeviceManager(None, ble=backend)
+    manager.transport, manager.ble_address = "ble", p.address
+    try:
+        assert await manager.call(lambda d: d.ping())
+        p.pin_lock()
+        for _ in range(2):
+            start = time.monotonic()
+            with pytest.raises(ToolError, match="unlock it on the device") as info:
+                await manager.call(lambda d: d.ping())
+            assert time.monotonic() - start < 3.0  # was 60 s of reconnecting
+            assert "pair" not in str(info.value).lower()
+        p.pin_unlock()
+        assert await manager.call(lambda d: d.ping())
+    finally:
+        await manager.close()
+        p.shutdown()
+    assert ble_threads() == []
+
+
+def test_cancelled_download_over_ble_frees_the_flipper(ble_device: FlipperDevice, peripheral: FakeBlePeripheral) -> None:
+    peripheral.flipper.fs["/ext/big.sub"] = bytes(300_000)
+    take = peripheral.flipper.ble_take
+
+    def slow(*args: Any, **kw: Any) -> bytes | None:
+        out = take(*args, **kw)
+        if out:
+            time.sleep(0.01)
+        return out
+
+    peripheral.flipper.ble_take = slow  # type: ignore[method-assign]
+    cancel = ble_device.transport.cancel_event = threading.Event()
+
+    def progress(done: int, total: int | None) -> None:
+        if done > 5000:
+            cancel.set()
+
+    with pytest.raises(FlipperCancelled):
+        ble_device.storage_read("/ext/big.sub", progress=progress)
+    ble_device.transport.cancel_event = None
+    ble_device.transport.open()
+    assert ble_device.ping()
+    assert sum(peripheral.indications) < 100_000
 
 
 def test_usb_device_is_not_ble(device: FlipperDevice) -> None:

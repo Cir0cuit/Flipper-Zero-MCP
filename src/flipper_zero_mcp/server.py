@@ -34,8 +34,7 @@ Register with Claude Code, e.g. in ``.mcp.json`` at the project root::
           "env": {
             "FLIPPER_ZERO_PORT": "${FLIPPER_ZERO_PORT:-auto}",
             "FLIPPER_ZERO_MCP_LOG": "WARNING"
-          },
-          "timeout": 120000
+          }
         }
       }
     }
@@ -50,15 +49,19 @@ import binascii
 import datetime as _dt
 import fnmatch
 import hashlib
+import inspect
+import json
 import logging
 import os
 import queue
 import re
+import signal
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections import deque
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar
@@ -72,16 +75,16 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from flipper_zero_mcp import __version__, ble_pair, flipper_format, subghz_analysis
-from flipper_zero_mcp.ble import BleDeviceInfo, scan_flippers
+from flipper_zero_mcp.ble import MACOS_HELP, BleDeviceInfo, scan_flippers
 from flipper_zero_mcp.device import (
-    EMULATE_ON_LOAD_APPS,
     INPUT_KEYS,
-    SUBGHZ_TX_DEFAULT_REPEAT,
+    MAX_APP_BUTTON_HOLD_MS,
     SUBGHZ_TX_MAX_REPEAT,
     UNKNOWN_APP,
     FlipperDevice,
 )
-from flipper_zero_mcp.keyboard import LAYOUTS, parse_hex_bytes
+from flipper_zero_mcp.doctor import connected, device_checks, format_report, host_checks
+from flipper_zero_mcp.doctor import summary as doctor_summary
 from flipper_zero_mcp.errors import (
     ConfirmationRequired,
     FlipperCancelled,
@@ -96,18 +99,43 @@ from flipper_zero_mcp.errors import (
     RpcAppActive,
     RpcError,
 )
-from flipper_zero_mcp.safety import Risk, classify_cli_command, classify_nfc_command, is_js_runner
+from flipper_zero_mcp.fap import FapFormatError, check_fap_api, parse_fap_manifest
+from flipper_zero_mcp.firmware import EMULATE_ON_LOAD_APPS, canonical_app, fork_of
+from flipper_zero_mcp.guide import INSTRUCTIONS, TOPICS, guide_index, guide_text
+from flipper_zero_mcp.hostfiles import (
+    MAX_OUTPUT_CHARS,
+    UploadItem,
+    clip_text,
+    local_name_problem,
+    remote_name_problem,
+    sent_size,
+    walk_local,
+)
+from flipper_zero_mcp.keyboard import LAYOUTS, MOMENTUM, STOCK, parse_hex_bytes, plan_ascii_entry, plan_text_entry
+from flipper_zero_mcp.keyboard_screen import count_hex_bytes, find_hex_keypad, find_keyboard, read_field
+from flipper_zero_mcp.safety import (
+    Risk,
+    classify_cli_command,
+    classify_nfc_command,
+    cli_command_transmits,
+    is_js_runner,
+    nfc_command_transmits,
+)
 from flipper_zero_mcp.screen import (
     ScreenFrame,
     find_crash_screen,
     find_send_softkey,
     frame_diff,
-    has_left_softkey,
     frame_diff_region,
     frame_to_ascii,
     frame_to_png,
+    has_left_softkey,
+    has_right_softkey,
     read_pairing_code,
+    write_gif,
 )
+from flipper_zero_mcp.screen_text import MenuWalker, find_text, fold_text, read_screen, render_text, selected_line
+from flipper_zero_mcp.toolsets import ToolPolicy, tool_meta
 from flipper_zero_mcp.transport import find_flipper_ports
 
 __all__ = [
@@ -123,6 +151,7 @@ __all__ = [
 logger = logging.getLogger("flipper_zero_mcp.server")
 
 T = TypeVar("T")
+F = TypeVar("F", bound=Callable[..., Any])
 
 # ----------------------------------------------------------------------------------------------
 # constants
@@ -132,6 +161,14 @@ SERVER_NAME = "flipper-zero"
 #: Quiet period / max wait used after input before taking the screenshot.
 _IDLE_QUIET_S = 0.3
 _IDLE_TIMEOUT_S = 3.0
+#: type_text: how long the app may take to save; how a field of unknown length is emptied.
+_SAVE_WAIT_S = 3.0
+_CLEAR_AT_ONCE, _CLEAR_ROUNDS = 64, 5
+#: select_item: how long the next menu may take to show its rows (a big folder is read first).
+_MENU_LOAD_S = 4.0
+#: The same while scrolling a menu, where the next look follows at once.
+_MENU_QUIET_S = 0.12
+_MENU_REDRAW_S = 0.8
 #: Pause between consecutive button presses of a sequence.
 _PRESS_GAP_S = 0.08
 #: Limits for ``navigate``.
@@ -139,19 +176,22 @@ _MAX_NAV_PRESSES = 200
 _MAX_WAIT_MS = 10_000
 _MAX_HOLD_MS = 10_000
 #: Upper bound for the summed wait/hold time of one navigate/press_button call; well below the
-#: usual MCP client timeout (120 s in the example config) so a call cannot hold the device for
-#: minutes.
+#: tool timeouts that MCP clients use, so a call cannot hold the device for minutes.
 _MAX_TOTAL_MS = 60_000
+#: Time to close the link when the server is told to stop.
+_SHUTDOWN_GRACE_S = 3.0
 #: Max seconds to wait for a cancelled worker to stop before releasing the device lock.
 _CANCEL_GRACE_S = 30.0
 #: After the link drops, keep trying to reopen the port this long (a crash/reboot takes a few
 #: seconds; the port is listed before it works).
 _RECONNECT_WAIT_S = 60.0
+#: Shortest wait for a port that is listed but does not work yet.
+_BOOT_WAIT_S = 10.0
 #: Uptime below "time since the link dropped + this" means the Flipper rebooted meanwhile.
 _REBOOT_SLACK_S = 20.0
 _REOPENED_NOTE = (
     "This report is from before the current connection: the link was opened again since (flipper_connect, "
-    "wait_for_device, reboot or flipper_disconnect), which writes no report. It says nothing about a reboot "
+    "wait_for_device or flipper_disconnect), which writes no report. It says nothing about a reboot "
     "after its time; for the current state use the top-level uptime_s (USB) and the screen."
 )
 #: Default capacity assumed by type_text: the NFC / 125 kHz RFID "Name the card" dialogs hold
@@ -160,12 +200,21 @@ _DEFAULT_TEXT_MAX = 21
 #: storage_list page size limits.
 _LIST_DEFAULT_LIMIT = 200
 _LIST_MAX_LIMIT = 1000
-#: Upper bound for CLI output returned to the agent (characters).
-_MAX_CLI_OUTPUT = 60_000
 #: Upper bound for host <-> Flipper file transfers.
 _MAX_TRANSFER_BYTES = 16 * 1024 * 1024
-#: Upper bound for storage_read (inline content must fit an MCP client's output budget).
-_MAX_READ_BYTES = 49_152
+#: Upper bounds for storage_read (inline content must fit an MCP client's output budget; base64 is
+#: 4/3 larger than the bytes).
+_MAX_READ_BYTES = 40_000
+_MAX_READ_BASE64_BYTES = 24_000
+#: Longest error text (it can carry the partial output of a CLI command).
+_MAX_ERROR_CHARS = 10_000
+#: Files of a folder upload or download listed by name in the result (problems are always listed).
+_FILES_SHOWN = 50
+#: Same-size files up to this many bytes are compared by MD5; bigger ones are captures, which are
+#: written once.
+_COMPARE_MAX_BYTES = 256 * 1024
+#: storage_list(recursive=true) stops after this many directory entries.
+_WALK_MAX_ENTRIES = 5000
 #: storage_download_dir: default / max files downloaded per call (a rerun skips what is there).
 _DIR_DEFAULT_MAX_FILES = 200
 _DIR_MAX_FILES = 1000
@@ -176,6 +225,11 @@ _PROGRESS_FILE_MIN = 32 * 1024
 #: Upper bound for files read by flipper_format_read / flipper_format_set (settings files are a
 #: few hundred bytes; a Read RAW .sub can be megabytes).
 _FF_MAX_BYTES = 65_536
+#: ir_send: largest remote it reads, and the pause between two buttons (receivers need one).
+_IR_MAX_BYTES = 512 * 1024
+_IR_GAP_S = 0.3
+#: Largest .fap read back before a start to compare its API version (about a second over USB).
+_FAP_CHECK_BYTES = {"usb": 1024 * 1024, "ble": 48 * 1024}
 #: subghz_identify compares at most this many captures per call.
 _IDENTIFY_MAX_FILES = 20
 #: Suffix of the temporary file flipper_format_set writes before renaming it over the original.
@@ -261,21 +315,23 @@ Screenshot = Annotated[
     bool, Field(description="Return the screen (image + text) after the action has settled.")
 ]
 Ascii = Annotated[
-    bool,
+    bool | None,
     Field(
-        description="Also return the text rendering of the screen (Unicode half blocks, 128 columns x 32 "
-        "lines, about 4 KB). false returns only the PNG and the note, which saves tokens."
+        description="The pixels as text (half blocks, 128x32 characters, 4 KB): true = always, false = never. "
+        "Default: only when the text on the screen could not be read."
     ),
 ]
 Confirm = Annotated[
     bool,
     Field(description="Must be true to perform this operation. Ask the user for permission first."),
 ]
+ReplaceConfirm = Annotated[
+    bool, Field(description="Needed with overwrite=true in /int and for settings files. Ask the user first.")
+]
 FlipperPath = Annotated[
     str,
     Field(
-        description="Absolute Flipper path: /ext/... (SD card), /int/... (internal flash) or /any/...; "
-        "printable ASCII, at most 255 characters."
+        description="Flipper path: /ext/... (SD card) or /int/... (internal flash)."
     ),
 ]
 
@@ -283,33 +339,25 @@ FlipperPath = Annotated[
 NameGlob = Annotated[
     str | None,
     Field(
-        description="Only names matching this shell pattern (* ? [abc]; case-insensitive like the SD "
-        "card's FAT), e.g. '*.sub' or '2026-11-22_*'. Directories are matched by name too."
+        description="Only names matching this pattern (* ? [abc], any case), e.g. '*.sub' or '2026-11-22_*'."
     ),
 ]
 NewerThan = Annotated[
     str | None,
     Field(
-        description="Only names that sort after this string (plain string comparison). Works for "
-        "timestamped names such as Sub-GHz autosaves: '2026-11-22_16,40' keeps everything saved after "
-        "16:40 that day."
+        description="Only names that sort after this text; for names that start with a time: '2026-11-22_16,40' "
+        "= saved after 16:40."
     ),
 ]
 
 AllowWhileAppRunning = Annotated[
     bool,
-    Field(
-        description="Bluetooth only: do it even though a heavy app (Sub-GHz) has run without a button press "
-        "for a while, so Read may hold a long BinRAW history or the Frequency Analyzer may run; screen stream "
-        "starts and file operations then crashed the Flipper (out of memory). Pass true only when neither is "
-        "open (e.g. the Sub-GHz menu after a blind exit), or after asking the user."
-    ),
+    Field(description="Bluetooth only: override the heavy-app guard; see the error that asks for it."),
 ]
 
 
 _PIN_DOC = (
-    "GPIO pin: PA7 (header pin 2), PA6 (3), PA4 (4), PB3 (5), PB2 (6), PC3 (7), PC1 (15), PC0 (16). "
-    "Logic level 3.3 V."
+    "PA7 = header pin 2, PA6 3, PA4 4, PB3 5, PB2 6, PC3 7, PC1 15, PC0 16 (3.3 V)."
 )
 Pin = Annotated[GpioPin, Field(description=_PIN_DOC)]
 
@@ -333,135 +381,6 @@ _RPC_HINTS: dict[int, str] = {
     58: "Wrong pin mode: configure the pin first with gpio_set_mode (input to read, output to write).",
     59: "The pin mode is unknown (never configured): call gpio_set_mode first.",
 }
-
-INSTRUCTIONS = """\
-Control a real Flipper Zero connected over USB or Bluetooth LE.
-
-Workflow for the GUI:
-1. screen_capture to see the 128x64 screen (image + text rendering; the text is pixel-exact).
-2. press_button / navigate to press buttons (up, down, left, right, ok, back); these return the
-   new screen, so verify the result after every step instead of pressing blindly. The text
-   rendering costs about 4 KB per call: pass ascii=false (also on app_start, app_exit and
-   wait_for_screen_change) when the image is enough. In apps that redraw all the time (Sub-GHz
-   Read with hopping) give wait_for_screen_change a region=[x0, y0, x1, y1] to watch.
-3. type_text when the on-screen keyboard (TextInput) is shown, e.g. when naming a file;
-   type_hex when the hex keypad (ByteInput: 0-7, 8-F, save) asks for bytes.
-From the desktop, OK opens the main menu; BACK goes back; long BACK usually exits an app.
-app_start opens an app directly by its exact name (faster and more reliable than menus);
-app_exit closes it.
-
-Prefer the dedicated RPC tools over the CLI: storage_* for files (SD card is /ext, internal flash
-is /int), device_info, power_info, app_*, gpio_*. Use cli_run for everything else (e.g. `help`,
-`loader list`, `info power`, `free`). Streaming CLI commands (log, subghz rx, ...) need
-interrupt_after_s. In big folders (/ext/subghz/Autosave) give storage_list glob, newer_than,
-sort='name' + reverse=true and names_only=true instead of paging through everything.
-storage_download_dir copies a whole folder (glob, newer_than) in one call and skips files already
-copied, so repeat it after a timeout. Over Bluetooth transfers are slow (a 1.3 MB file ~2 min).
-flipper_format_read parses 'Key: value' files (.sub, .ir, settings); flipper_format_set changes
-one key (confirm=true) instead of rewriting a whole settings file with storage_write.
-subghz_identify names the devices in a RAW / BinRAW .sub capture with rtl_433 and rates each:
-report only verdict=confirmed devices; noise produces chance decodes. rtl_433 is a separate
-program that has to be installed on this computer; without it the tool's error says where to get
-it.
-
-Capturing Sub-GHz signals (README "Capturing Sub-GHz signals"): survey with the Frequency
-Analyzer for 5-15 min, ignoring known noise (LTE band edges, constant carriers); then Read on one
-busy frequency at a time, not wide hopping (hop only over a short Hopper_frequency list in
-/ext/subghz/assets/setting_user). Keep BinRAW + Autosave on and analyse the files with
-subghz_identify; FM BinRAWs are often strong AM devices. FM476 also covers FM238. Read and Read
-RAW share last_subghz.settings, and turning Hopping off in the Read config can leave the last
-hopper frequency selected instead of Default_frequency: re-check the Frequency row after it. Restart the Sub-GHz app after changing Radio Settings.
-
-RPC-mode apps (app_start(name, args='RPC') + app_load_file / app_button_*) live only as long as
-the RPC session: any CLI command closes the session and the Flipper closes the app, so cli_run
-refuses while one is running (app_status and flipper_status stay safe). Call app_exit first.
-
-To transmit a saved Sub-GHz signal use subghz_tx_file (a fixed number of repeats, then it
-stops). Do not use Sub-GHz in RPC mode with app_button_press for that: Momentum and RogueMaster
-firmware crash when such a transmission ends, so the server refuses it there.
-
-Safety: operations that delete or overwrite data, reboot, change the clock, drive GPIO pins,
-run JavaScript or transmit radio/IR signals (including app_button_press) require confirm=true.
-NFC, 125 kHz RFID and iButton emulate as soon as they get a file (app_load_file in RPC mode, or
-app_start with a file argument), so those need confirm=true too; app_exit stops the emulation.
-Ask the user for permission first and only then repeat the call with confirm=true. Never
-transmit on radio bands without the user's explicit consent.
-OK on a screen with a "Send" softkey transmits (Sub-GHz Read RAW after a recording: OK starts,
-OK stops, the next OK sends; saved Sub-GHz keys; the Infrared Learn result). press_button and
-navigate refuse OK there without confirm=true (navigate checks before every OK step). On a saved
-key's Send screen Momentum, Unleashed and RogueMaster also transmit on the arrow keys; those are
-refused there too. type_text and type_hex refuse any Send screen. Leave such a screen with BACK or
-app_exit. A Read RAW recording is already on the SD card (/ext/subghz/RAW_.sub) without pressing
-Save. In the Infrared app OK on a remote's button (saved remotes, Universal Remotes) sends at once
-with no "Send" label, so OK is refused there without confirm=true whenever the app is known to be
-Infrared (started with app_start, or over USB); over Bluetooth an Infrared app opened from the menu
-is not recognised: do not press OK on its button lists without the user's consent.
-The connection is opened lazily and re-established automatically after the link drops (USB or
-Bluetooth; a call is only repeated automatically if it had not reached the device yet).
-
-Bluetooth LE (instead of USB): set FLIPPER_ZERO_TRANSPORT=ble and FLIPPER_ZERO_BLE_ADDRESS, or
-call flipper_connect(ble_address=...). flipper_ble_scan finds Flippers (addresses 80:E1:26:...).
-Pair once with flipper_ble_pair(address): if the same Flipper is also connected over USB, the
-server reads the 6-digit code from its screen; otherwise the call returns and you must ask the
-user for the code on the Flipper and call flipper_ble_pair(address, pin=...) within about 25 s
-(every attempt shows a new code). Bluetooth carries RPC only: cli_run, nfc_cli and
-subghz_tx_file need USB; uptime and the running app's name are not available; file transfers
-are slow. The Flipper accepts one Bluetooth connection at a time (close the phone app first).
-Over Bluetooth desktop_unlock also opens a PIN lock (the firmware does not check the PIN), so it
-needs confirm=true there.
-
-Apps:
-- External apps: app_start with the .fap path (/ext/apps/<category>/<app>.fap; storage_list
-  /ext/apps to find it). The first run unpacks assets and can take many seconds; the server waits.
-- "Preload failed: Not enough memory" / status 16 depends on heap fragmentation (the largest free
-  block), not only free heap: after many app launches reboot (ask the user) and retry.
-- Games built on flipperzero-game-engine ignore short presses; press_button retries a press that
-  changed nothing as a 250 ms held tap, and app_exit falls back to held BACK. In navigate use
-  hold:<key>:250.
-- Some apps exit only via a menu entry such as 'Exit'; app_exit then reports the app still running.
-- Never use cli_run 'loader close': scene-based apps (tpms_reader, unitemp, weather_station
-  derivatives) skip their cleanup and the Flipper crashes. Use app_exit.
-- app_smoke_test starts an app, checks it runs, closes it and checks the Flipper did not reboot.
-  dap_link, mtp, flip_tdi and ldtoypad switch the USB mode (the connection drops); hc_sr04 drives
-  GPIO pins: they need confirm=true.
-
-Crashes, reboots, updates:
-- After a crash or reboot the port is listed but fails for a few seconds ("device attached to the
-  system is not functioning", "Write timeout", ClearCommError 22); the server keeps reconnecting
-  for up to 60 s. flipper_status then reports uptime_s and last_reconnect.rebooted; the screen
-  shows "Flipper crashed and was rebooted <reason>" after a crash.
-- last_reconnect stays until the next dropped link (at, age_s, transport say when and over which
-  link it was taken). With reopened_since: true the link was opened again later (flipper_connect,
-  wait_for_device, reboot), so it is not about the current connection: use uptime_s and the screen.
-- Bluetooth has no uptime: last_reconnect.rebooted is "likely" when an app that ran before the link
-  dropped is gone after the reconnect, "unlikely" when one still runs, null when none was known.
-  With no app running the reconnect takes one screenshot: the crash screen makes rebooted true
-  (crash_reason). flipper_status shows last_crash {seen_at, reason_text} once any screenshot
-  showed "Flipper crashed and was rebooted"; reason_text is the reason read from that screen
-  ("out of memory", "furi_check failed", ...), null when the server could not read it.
-- Out of memory over Bluetooth: a heavy app (Sub-GHz Frequency Analyzer or Read with a long BinRAW
-  history, external CC1101) leaves little heap, and a new RPC session, a screen stream start
-  (every screenshot over Bluetooth starts one, and so does every OK step of navigate even with
-  screenshot=false, to check for a "Send" softkey; on Momentum/Unleashed/RogueMaster also the first
-  arrow step after another key) or file transfers then crashed the Flipper four times (about 30
-  BinRAW history entries were enough). Safe capture procedure over Bluetooth: start Read, then
-  let it run with zero RPC traffic (no screenshots, no storage calls) in rounds of about 5 min;
-  exit it blind with navigate('back left back', screenshot=false, confirm=true) (BACK opens
-  "Discard Signals?", LEFT = Continue frees the history, BACK closes the app; confirm only skips
-  the Send-softkey checks, which would start the stream; BACK steps never start the stream); only
-  then take screenshots, list and download. The server enforces this: once Sub-GHz
-  (FLIPPER_ZERO_HEAVY_APPS) has run without a button press for 30 s, screenshots, screen checks
-  and storage_* / flipper_format_* / subghz_identify calls are refused until the app is closed,
-  unless allow_while_app_running=true (only when Read and the Frequency Analyzer are not open, or
-  the user agrees). The guard knows Sub-GHz only from app_start: open it with app_start('Sub-GHz'),
-  not through the menus (over Bluetooth an app opened there has no name, and nothing is refused).
-  flipper_status reports heavy_app_running, heavy_app_guard and heavy_app_risk.
-- "in use by another program" (Windows: Access is denied): another process holds the port. The
-  reverse also applies: call flipper_disconnect before fbt flash_usb_full, scripts/selfupdate.py
-  or other serial tools, and wait_for_device afterwards (the updater runs for minutes). Compare
-  firmware_commit with the build; press OK on the "... firmware Updated" screen.
-"""
-
 
 # ----------------------------------------------------------------------------------------------
 # navigation step grammar
@@ -633,8 +552,9 @@ def _explain(exc: BaseException, *, ble: bool = False) -> str:
     if isinstance(exc, FlipperRebooting):
         return (
             f"{exc}. Usually it comes back within seconds: retry (the server keeps reconnecting for "
-            f"{_RECONNECT_WAIT_S:g} s), then check flipper_status (uptime_s, last_reconnect) and the screen "
-            "('Flipper crashed and was rebooted' names the reason). If it stays stuck, a program holding the "
+            f"{_RECONNECT_WAIT_S:g} s after a drop; for a firmware update use wait_for_device), then check "
+            "flipper_status (uptime_s, last_reconnect) and the screen ('Flipper crashed and was rebooted' names the "
+            "reason). If it stays stuck, a program holding the "
             "port (fbt, a serial monitor) can keep it hung: close that program."
         )
     if isinstance(exc, FlipperDisconnected):
@@ -646,9 +566,9 @@ def _explain(exc: BaseException, *, ble: bool = False) -> str:
     if isinstance(exc, FlipperTimeout):
         if str(exc).startswith("no reply to RPC "):
             return f"Timed out: {exc}. {_NO_RPC_REPLY_HINT}"
-        return f"Timed out: {exc}"
+        return clip_text(f"Timed out: {exc}", _MAX_ERROR_CHARS)  # carries the command's output so far
     if isinstance(exc, FlipperCancelled):
-        return f"Cancelled: {exc}"
+        return clip_text(f"Cancelled: {exc}", _MAX_ERROR_CHARS)
     if isinstance(exc, RpcAppActive):
         return f"Refused: {exc}."
     if isinstance(exc, ConfirmationRequired):
@@ -666,12 +586,13 @@ def _require_confirm(confirm: bool, what: str) -> None:
     """Raise :class:`ToolError` unless the agent passed ``confirm=True``."""
     if not confirm:
         raise ToolError(
-            f"Confirmation required: {what}. Ask the user for permission, then call this tool again "
-            "with confirm=true."
+            f"Confirmation required: {what}. Unless the user already agreed to this, alone or as part of a batch, "
+            "ask for permission. Then call this tool again with confirm=true."
         )
 
 
 _BLIND_EXIT = "navigate('back left back', screenshot=false, confirm=true)"
+_BLIND_EXIT_KEYS = [("short", "back"), ("short", "left"), ("short", "back")]
 
 
 #: flipper_status over Bluetooth while an app of unknown name runs (the guard cannot protect it).
@@ -740,6 +661,11 @@ def _env_ble_address() -> str | None:
         return value
 
 
+def _letters_digits(name: str) -> str:
+    """For comparing button names: "Vol +", "vol_+" and "VOL+" are the same."""
+    return re.sub(r"[\s_]", "", name.lower())
+
+
 def _letters(name: str) -> str:
     return re.sub(r"[^a-z]", "", name.lower())
 
@@ -764,6 +690,17 @@ def _env_heavy_idle_s() -> float:
         return _HEAVY_IDLE_DEFAULT_S
 
 
+def _describe_target(target: dict[str, Any]) -> str:
+    """``usb auto`` / ``Bluetooth 80:E1:...`` for error texts."""
+    return f"Bluetooth {target['address']}" if target["transport"] == "ble" else f"USB {target['port']}"
+
+
+_NO_TX = (
+    "The user started this server with FLIPPER_ZERO_NO_TX=1: it never transmits or emulates. Only the user can change "
+    "that, in the server's configuration."
+)
+
+
 class HeavyAppRefused(ToolError):
     """The heavy-app guard refused RPC work over Bluetooth (see :meth:`DeviceManager.call`)."""
 
@@ -774,6 +711,8 @@ def _normalize_address(address: str) -> str:
     Raises:
         ValueError: not a Bluetooth address.
     """
+    if sys.platform == "darwin":
+        raise ValueError(MACOS_HELP)
     addr = address.strip().upper().replace("-", ":")
     if not _BLE_ADDRESS_RE.match(addr):
         raise ValueError(f"not a Bluetooth address: {address!r} (expected AA:BB:CC:DD:EE:FF; flipper_ble_scan lists them)")
@@ -883,10 +822,12 @@ class DeviceManager:
         #: monotonic time :attr:`last_reconnect` was written.
         self._reconnect_at: float | None = None
         #: The link was opened again after :attr:`last_reconnect` without a new report (flipper_connect,
-        #: wait_for_device, reboot, flipper_disconnect), so it no longer describes the current connection.
+        #: wait_for_device, flipper_disconnect), so it no longer describes the current connection.
         self._reopened_since_report = False
         #: The running app last observed on the device that was dropped (see :class:`_AppSeen`).
         self._app_before_drop: _AppSeen | None = None
+        #: Why the Bluetooth link of that device ended, as far as the transport knows.
+        self._drop_cause: str | None = None
         #: The last "Flipper crashed and was rebooted" screen seen (``FlipperDevice.crash_seen``),
         #: kept across reconnects.
         self.last_crash: dict[str, str | None] | None = None
@@ -977,7 +918,8 @@ class DeviceManager:
             await self._drop()
         if wait_s is None:
             wait_s = 0.0 if self._lost_at is None else self._lost_at + _RECONNECT_WAIT_S - time.monotonic()
-        deadline = time.monotonic() + max(0.0, wait_s)
+        started = time.monotonic()
+        deadline = started + max(0.0, wait_s)
         delay = 0.5
         logger.info("connecting to Flipper (%s)", self.target())
         while True:
@@ -985,7 +927,10 @@ class DeviceManager:
                 dev = await anyio.to_thread.run_sync(self._open_device)
                 break
             except (FlipperNotFound, FlipperDisconnected, FlipperTimeout) as exc:
-                if time.monotonic() + delay > deadline:
+                # A port that is there but not ready belongs to a Flipper that is starting: give it
+                # a moment even long after the drop (a firmware update takes minutes).
+                until = max(deadline, started + _BOOT_WAIT_S) if isinstance(exc, FlipperRebooting) else deadline
+                if time.monotonic() + delay > until:
                     raise
                 logger.info("Flipper not reachable yet (%s); retrying in %.1f s", exc, delay)
                 await anyio.sleep(delay)
@@ -995,13 +940,29 @@ class DeviceManager:
         if self._lost_at is not None:
             lost_for = time.monotonic() - self._lost_at
             self._lost_at = None
-            before = self._app_before_drop
-            self.last_reconnect = await anyio.to_thread.run_sync(lambda: _reboot_check(dev, lost_for, before))
+            before, cause = self._app_before_drop, self._drop_cause
+            self.last_reconnect = await anyio.to_thread.run_sync(lambda: _reboot_check(dev, lost_for, before, cause))
             self._reconnect_at = time.monotonic()
             self._reopened_since_report = False
-        elif self.last_reconnect is not None:
-            self._reopened_since_report = True
+        else:
+            if self.last_reconnect is not None:
+                self._reopened_since_report = True
+            await anyio.to_thread.run_sync(self._carry_app_over, dev)
         return dev
+
+    def _carry_app_over(self, dev: FlipperDevice) -> None:
+        """After a deliberate reopen over Bluetooth: keep the running app's name for the heavy-app guard.
+
+        Closing the link does not close the app, and Bluetooth cannot tell its name again.
+        """
+        before, self._app_before_drop = self._app_before_drop, None
+        if not dev.is_ble or before is None or before.name is None or before.rpc or before.name == UNKNOWN_APP:
+            return
+        try:
+            if dev.app_is_locked():
+                dev._note_app(before.name)
+        except FlipperError as exc:
+            logger.debug("could not check the running app after reopening: %s", exc)
 
     def reconnect_report(self) -> dict[str, Any] | None:
         """:attr:`last_reconnect` with its age, marked when the link was opened again since."""
@@ -1080,10 +1041,14 @@ class DeviceManager:
         if dev is not None:
             self.note_crash(dev)
             self._app_before_drop = _AppSeen.of(dev)
-            try:
-                await anyio.to_thread.run_sync(dev.close)
-            except Exception:  # best effort: the port may already be gone
-                logger.debug("error closing device", exc_info=True)
+            self._drop_cause = getattr(dev.transport, "last_disconnect_reason", None)
+            self._activity_at = max(self._activity_at, dev.last_input_at or 0.0)
+            # Shielded: a cancelled call or a server shutdown must not leave the port open.
+            with anyio.CancelScope(shield=True):
+                try:
+                    await anyio.to_thread.run_sync(dev.close)
+                except Exception:  # best effort: the port may already be gone
+                    logger.debug("error closing device", exc_info=True)
 
     async def call(
         self,
@@ -1170,8 +1135,12 @@ class DeviceManager:
                 with dev.screen_stream():
                     return fn(dev)
             finally:
-                dev.transport.cancel_event = None
-                dev.work_guard = None
+                # Only this call's own objects: a worker that outlived its cancellation must not
+                # take them away from the call that runs now.
+                if dev.transport.cancel_event is cancel:
+                    dev.transport.cancel_event = None
+                if dev.work_guard is guard:
+                    dev.work_guard = None
                 done.set()
 
         try:
@@ -1184,7 +1153,15 @@ class DeviceManager:
                 with anyio.CancelScope(shield=True):
                     finished = await anyio.to_thread.run_sync(done.wait, _CANCEL_GRACE_S)
                 if not finished:
-                    logger.warning("cancelled device call did not stop within %.0f s", _CANCEL_GRACE_S)
+                    # The worker still uses this device, and the next call must not share it.
+                    logger.warning(
+                        "cancelled device call did not stop within %.0f s; dropping the link", _CANCEL_GRACE_S
+                    )
+                    dev.transport.abort()
+                    self.mark_lost()
+                    if self._device is dev:
+                        self._app_before_drop = _AppSeen.of(dev)
+                        self._device = None
                 else:
                     logger.info("device call cancelled and stopped")
             raise
@@ -1201,7 +1178,11 @@ class DeviceManager:
             except ValueError as exc:
                 raise ToolError(_explain(exc)) from exc
         async with self._lock:
+            before = (self.transport, self.port, self.ble_address)
+            old_target = self.target()
+            worked = self.connected
             await self._drop()
+            app_before = self._app_before_drop
             if address is not None:
                 self.transport, self.ble_address = "ble", address
             elif port is not None:
@@ -1210,10 +1191,22 @@ class DeviceManager:
                 self.port = None if not port or port.lower() == "auto" else port
                 if self._custom_factory is not None:
                     logger.info("custom device factory in use; ignoring port %r", port)
+            changed = self.target() != old_target
+            if changed:
+                # The drop of the old link says nothing about the new one: do not wait for it to
+                # come back and do not report a reboot of it.
+                self._lost_at = None
+                self._app_before_drop = None
             try:
                 return await self._ensure()
             except (FlipperError, ValueError, OSError) as exc:
-                raise ToolError(_explain(exc, ble=self.is_ble)) from exc
+                text = _explain(exc, ble=self.is_ble)
+                if changed and (worked or address is None):
+                    # A wrong port must not stay selected, also when no link was open before.
+                    self.transport, self.port, self.ble_address = before
+                    self._app_before_drop = app_before  # the heavy-app guard still needs its name
+                    text += f" Kept the previous link ({_describe_target(old_target)}): the next call uses it again."
+                raise ToolError(text) from exc
 
     async def wait_for(self, timeout_s: float) -> FlipperDevice:
         """Connect, retrying while the Flipper is missing or rebooting, for up to ``timeout_s``."""
@@ -1342,7 +1335,9 @@ def _ble_reboot_check(dev: FlipperDevice, result: dict[str, Any], before: _AppSe
     return result
 
 
-def _reboot_check(dev: FlipperDevice, lost_for: float, before: _AppSeen | None = None) -> dict[str, Any]:
+def _reboot_check(
+    dev: FlipperDevice, lost_for: float, before: _AppSeen | None = None, cause: str | None = None
+) -> dict[str, Any]:
     """After a reconnect: did the Flipper reboot while the link was down?
 
     USB reads the CLI ``uptime``. Bluetooth has no uptime: an app that ran before the drop
@@ -1355,6 +1350,8 @@ def _reboot_check(dev: FlipperDevice, lost_for: float, before: _AppSeen | None =
         "transport": "ble" if dev.is_ble else "usb",
         "disconnected_for_s": round(lost_for, 1),
     }
+    if cause:
+        result["cause"] = cause
     if dev.is_ble:
         return _ble_reboot_check(dev, result, before)
     try:
@@ -1433,6 +1430,12 @@ def _await_new_screen(dev: FlipperDevice, base: ScreenFrame, *, min_diff: int, t
                 return True
 
 
+def _takes_bluetooth(name: str) -> bool:
+    """``True`` for apps that switch the Bluetooth radio to a keyboard / remote profile (``hid_app``)."""
+    stem = name.rsplit("/", 1)[-1].lower()
+    return stem.startswith("hid_ble") or "/bluetooth/" in name.lower() or stem in ("bluetooth remote", "remote.fap")
+
+
 def _is_app_path(name: str) -> bool:
     """``True`` when app_start got a file path (an external ``.fap``) instead of an app name."""
     return name.startswith("/") or name.lower().endswith(".fap")
@@ -1459,7 +1462,30 @@ def _heap_advice(dev: FlipperDevice) -> str:
     )
 
 
-def _start_app(dev: FlipperDevice, name: str, args: str) -> str:
+def _check_app_version(dev: FlipperDevice, path: str, size: int) -> None:
+    """Refuse (ToolError) a .fap built for another firmware API than the Flipper has.
+
+    Momentum, Unleashed and RogueMaster then ask "App Too Old / Continue anyways?" and answer no
+    request until somebody presses a key on the Flipper; on Momentum pressing BACK there crashes it.
+    """
+    if size > _FAP_CHECK_BYTES["ble" if dev.is_ble else "usb"]:
+        return
+    try:
+        problem = check_fap_api(
+            parse_fap_manifest(dev.storage_read(path)), int(dev.device_info().get("firmware_api_major", ""))
+        )
+    except (FapFormatError, ValueError) as exc:
+        logger.debug("could not check the API version of %s: %s", path, exc)
+        return
+    if problem:
+        raise ToolError(
+            f"Not started: {problem} The Flipper would ask 'App Too Old / Continue anyways?' (or refuse), and stops "
+            "answering until somebody presses a key on it. Get a build for this firmware. To try it anyway the user "
+            "must be at the Flipper and press RIGHT (Continue), never BACK; then repeat with confirm=true."
+        )
+
+
+def _start_app(dev: FlipperDevice, name: str, args: str, *, any_version: bool = False) -> str:
     """Start ``name`` and wait for its screen; return a note for the agent.
 
     A ``.fap`` path is checked first (the loader's own error for a missing file is "invalid
@@ -1467,7 +1493,10 @@ def _start_app(dev: FlipperDevice, name: str, args: str) -> str:
     SD card), and a timeout is double-checked against the loader state before failing.
     """
     is_path = _is_app_path(name)
-    if is_path and name.startswith("/") and dev.storage_stat(name) is None:
+    st = dev.storage_stat(name) if is_path and name.startswith("/") else {}
+    if st and not any_version:
+        _check_app_version(dev, name, int(st.get("size") or 0))
+    if st is None:
         folder = name.rsplit("/", 1)[0] or "/"
         raise ToolError(
             f"File not found: {name}. List the installed apps with storage_list({folder!r}) or "
@@ -1494,6 +1523,8 @@ def _start_app(dev: FlipperDevice, name: str, args: str) -> str:
         if exc.status == 16:  # ERROR_APP_CANT_START: often "Preload failed: Not enough memory"
             raise FlipperError(f"{exc}. The screen may show the loader's reason. {_heap_advice(dev)}") from exc
         raise
+    if args == "RPC":
+        return note + " in RPC mode: it is ready for app_load_file, and the desktop stays on the screen until then"
     # Return only once the app's screen is up, so the next input reaches the app.
     if not _await_new_screen(dev, before, min_diff=_APP_SCREEN_MIN_DIFF, timeout=_APP_SCREEN_TIMEOUT_S):
         note += f" (its screen did not appear within {_APP_SCREEN_TIMEOUT_S:g} s; check it)"
@@ -1516,11 +1547,17 @@ def _exit_app(dev: FlipperDevice) -> tuple[str, ScreenFrame]:
     presses = 0
     idle_backs = 0  # BACK presses since no app runs (leaving menus; the desktop may animate)
     dialog = False
-    held = False  # BACK as a held tap, for game-engine apps that miss short presses
+    used = 0
+    # Short presses first; then held taps, for game-engine apps that miss short ones; then a long
+    # press, for apps that say "Hold to exit" (Bluetooth Remote).
+    how = 0
+    ways = ("", " (as held taps)", " (held down)")
 
     def back() -> ScreenFrame:
         nonlocal presses
-        if held:
+        if how == 2:
+            dev.press("back", "long")
+        elif how == 1:
             dev.press("back", "hold", hold_ms=_HELD_TAP_MS)
         else:
             dev.press("back", "short")
@@ -1530,8 +1567,8 @@ def _exit_app(dev: FlipperDevice) -> tuple[str, ScreenFrame]:
     while presses < _MAX_EXIT_BACKS:
         frame = back()
         running = dev.app_is_locked()
-        if running and not held and frame_diff(history[-1], frame) == 0:
-            held = True  # a short BACK did nothing at all: try a held one from now on
+        while running and how < 2 and frame_diff(history[-1], frame) == 0:
+            how += 1  # this kind of BACK did nothing at all: try the next one from now on
             frame = back()
             running = dev.app_is_locked()
         if not running:
@@ -1539,7 +1576,10 @@ def _exit_app(dev: FlipperDevice) -> tuple[str, ScreenFrame]:
             if frame_diff(history[-1], frame) == 0 or idle_backs >= 3:
                 break
         elif frame_diff(history[-1], frame) == 0:
-            break  # not even a held BACK changes anything: the app does not exit with BACK
+            break  # not even a long BACK changes anything: the app does not exit with BACK
+        used = max(used, how)
+        if how == 2:
+            how = 0  # the menu behind such a screen wants short presses again
         if running and len(history) >= 2 and frame_diff(history[-2], frame) == 0:
             # BACK toggles a dialog open and shut, and the frame that repeated is either the app
             # screen (static app) or the dialog (the app behind it animates, so its visits
@@ -1551,7 +1591,7 @@ def _exit_app(dev: FlipperDevice) -> tuple[str, ScreenFrame]:
             break
         history.append(frame)
     running = dev.app_is_locked()
-    note = f"Pressed BACK {presses}x" + (" (as held taps)" if held else "") + "; "
+    note = f"Pressed BACK {presses}x{ways[max(how, used)]}; "
     note += "an app is still running" if running else "no app running"
     if dialog:
         note += (
@@ -1567,22 +1607,43 @@ def _exit_app(dev: FlipperDevice) -> tuple[str, ScreenFrame]:
 
 
 def _screen_result(
-    dev: FlipperDevice, frame: ScreenFrame, *, scale: int = 4, ascii: bool = True, note: str = ""
+    dev: FlipperDevice, frame: ScreenFrame, *, scale: int = 4, ascii: bool | None = None, note: str = ""
 ) -> list[Image | str]:
-    """Build the ``[Image(png), text]`` result of screenshot-returning tools."""
+    """Build the ``[Image(png), text]`` result of screenshot-returning tools.
+
+    The text is a status line and the words on the screen, read with the firmware's fonts. The pixels
+    follow as half blocks with ``ascii=True``, and by default (``None``) when nothing was readable.
+    """
     dev.last_shown_frame = frame
-    if not _arrow_sends(frame):
+    if _arrow_sends(frame):
+        dev.no_arrow_send_at = None
+    elif frame is dev.latest_frame or frame.timestamp >= (dev.last_input_at or 0.0):
         dev.no_arrow_send_at = dev.inputs_sent
     status = f"Screen {frame.width}x{frame.height}, frame #{frame.seq}"
     if frame.orientation:
         status += f", orientation {frame.orientation}"
+    screen = read_screen(frame)
+    if frame.inverted and screen.coverage >= _MIN_COVERAGE:  # a dark desktop picture is no dark mode
+        status += ", dark mode (white on black)"
     if dev.locked:
         status += ". Desktop is LOCKED (input goes to the lock screen; use desktop_unlock)"
     text = f"{note.rstrip('.')}. {status}." if note else f"{status}."
-    if ascii:
+    words = render_text(screen.lines)
+    if screen.coverage < _MIN_COVERAGE and sum(c.isalnum() for c in words) < 2:
+        words = ""  # one digit of the battery level between the pictures of the desktop
+    if words:
+        text += f"\n{_TEXT_HEADER}\n{words}"
+    if ascii or (ascii is None and not (words and screen.coverage >= _MIN_COVERAGE)):
         text += "\n" + frame_to_ascii(frame, "blocks")
     return [Image(data=frame_to_png(frame, scale=scale), format="png"), text]
 
+
+#: Above the words of a screen in tool results.
+_TEXT_HEADER = "Text (> = selected, [ ] = button or highlighted):"
+#: With less of the ink explained by text than this, the pixels are sent as well (icons, artwork).
+_MIN_COVERAGE = 0.2
+
+_EMULATE_ROW = fold_text("Emulate")  # "Emulate", "Emulate UID"
 
 _SEND_RISK = (
     "the screen shows a 'Send' softkey, and OK there transmits on air (Sub-GHz Read RAW after a "
@@ -1596,9 +1657,18 @@ def _may_transmit(action: NavAction) -> bool:
 
 
 def _check_send_softkey(dev: FlipperDevice, done: list[NavAction]) -> None:
-    """Refuse (ToolError) when the settled screen shows the "Send" softkey; ``done`` = steps already run."""
+    """Refuse (ToolError) when OK on the settled screen transmits: the "Send" softkey, or a selected
+    menu row "Emulate". ``done`` = steps already run."""
     frame = dev.wait_for_idle(quiet=_IDLE_QUIET_S, timeout=_SEND_CHECK_SETTLE_S)
     if find_send_softkey(frame) is None:
+        row = selected_line(read_screen(frame).lines)
+        if row is not None and fold_text(row.text).startswith(_EMULATE_ROW):
+            dev.last_shown_frame = frame
+            ran = f" Steps already executed: {_describe_actions(done)}." if done else " Nothing was pressed."
+            raise ToolError(
+                f"Refused to press OK: the selected menu row is {row.text!r}, which starts emulating a card or key at "
+                f"once.{ran} It needs the user's consent: ask, then repeat with confirm=true."
+            )
         return
     dev.last_shown_frame = frame
     ran = f" Steps already executed: {_describe_actions(done)}." if done else " Nothing was pressed."
@@ -1609,7 +1679,151 @@ def _check_send_softkey(dev: FlipperDevice, done: list[NavAction]) -> None:
     )
 
 
-def _check_keyboard_screen(dev: FlipperDevice) -> None:
+def _type_and_save(
+    dev: FlipperDevice, frame: ScreenFrame, text: str, clear_existing: int | None, max_length: int
+) -> tuple[ScreenFrame, str]:
+    """``type_text``: read the keyboard on ``frame``, type, compare the field, save.
+
+    Returns the screen after it and a note. Raises :class:`ToolError` without pressing anything when
+    no keyboard is open, and without saving when the field does not show what was typed.
+    """
+    if _shows_popup(frame):  # the keyboard's message about the last try; the firmware removes it after 4 s
+        dev.press("left")  # it swallows any key
+        frame = _settle(dev)
+    view = find_keyboard(frame)
+    if view is None:
+        dev.last_shown_frame = frame
+        raise ToolError(
+            "No on-screen text keyboard is visible, so nothing was typed. Look at the screen (screen_capture) and open "
+            "it first; for the hex keypad use type_hex. If a keyboard is there but in another font (asset pack), pass "
+            "layout='momentum' (or stock / unleashed) together with clear_existing to type blindly."
+        )
+    if view.cursor is None:
+        dev.press("down")  # the text cursor was being moved: back to the keys
+        frame = _settle(dev)
+        view = find_keyboard(frame)
+        if view is None or view.cursor is None:
+            raise ToolError("The keyboard has no selected key, so nothing was typed. Press DOWN and try again.")
+    forked = view.layout != "stock"
+    by_events = forked and dev.fork().has_ascii_events
+    keys = None if by_events else MOMENTUM if forked else dev.keyboard_layout()
+    if keys is MOMENTUM and not forked:
+        keys = STOCK  # an app that brings the stock keyboard along
+    if keys is not None and view.layout == "momentum-symbols":
+        raise ToolError("The keyboard shows its symbol page. Press the [A+] key (left end of the bottom row) first.")
+    before = read_field(frame)
+    if before is not None and not before.caret_at_end:
+        raise ToolError(
+            f"The text cursor stands inside {before.text!r}, so nothing was typed. Move it to the end first: UP until no "
+            "key is selected, RIGHT to the end, DOWN."
+        )
+    # Before anything is deleted: refuse a text that this keyboard cannot type.
+    if by_events:
+        plan_ascii_entry(text, max_length=max_length, layout=dev.keyboard_layout())
+    else:
+        plan_text_entry(text, max_length=max_length, layout=keys or STOCK)
+    header = _keyboard_header(frame)
+    clear, existing, kept = 0, 0, ""  # a highlighted suggestion is replaced by the first character
+    if not view.highlighted and clear_existing is not None:
+        clear = clear_existing
+        if before is not None and not before.cut:
+            existing, kept = len(before.text), before.text[: max(0, len(before.text) - clear)]
+        else:  # longer than the field shows
+            existing = clear + (0 if view.capitals else 1)
+            kept = before.text[: max(0, len(before.text) - clear)] if before is not None else ""
+    elif not view.highlighted and before is not None and not before.cut:
+        # One more than is visible, for a trailing space.
+        clear = existing = len(before.text) + 1 if before.text else 0
+    elif not view.highlighted:
+        # Of unknown length: delete until nothing is left.
+        for _ in range(_CLEAR_ROUNDS):
+            dev.delete_characters(_CLEAR_AT_ONCE, ascii_event=by_events)
+            now = find_keyboard(_settle(dev))
+            if now is None or now.capitals:
+                break
+        else:
+            raise ToolError("The text in the field could not be deleted, so nothing was typed. Empty it by hand (long BACK).")
+    dev.type_text(text, clear_existing=clear, max_length=max_length, layout=keys, start=view.cursor, existing=existing, save=False)
+    frame = _settle(dev)
+    field = read_field(frame)
+    wanted, seen = _fold_field(kept + text), _fold_field(field.text) if field is not None else ""
+    beginning_unknown = bool(kept) and before is not None and before.cut
+    if field is None or not field.cut:
+        right = seen == wanted or (beginning_unknown and seen.endswith(wanted))
+    else:  # only the end of the text fits the field
+        right = wanted.endswith(seen) or (beginning_unknown and seen.endswith(wanted))
+    note = f"Typed and saved {('...' if beginning_unknown else '') + kept + text!r}"
+    if field is None:
+        note += " (the field could not be read back: check the name)"
+    elif right and field.cut and any(wanted[:n].endswith(seen) for n in range(len(seen), len(wanted))):
+        # "xxxx...": the end looks the same when the Flipper dropped characters.
+        note += " (the field shows only its end, which repeats: check that the name is complete)"
+    elif not right:
+        dev.last_shown_frame = frame
+        shown = ("..." if field.cut else "") + field.text
+        raise ToolError(
+            f"Not saved: the field shows {shown!r} instead of {kept + text!r}. The keyboard is still open: call "
+            "type_text again (it replaces the text), or leave it with BACK. A shorter text than typed means that the "
+            "field holds fewer characters (max_length)."
+        )
+    dev.press_save_key(ascii_event=by_events)
+    # The app may write the file before it leaves the keyboard: give it time.
+    deadline = time.monotonic() + _SAVE_WAIT_S
+    while True:
+        frame = _settle(dev)
+        after = find_keyboard(frame)
+        refused = _shows_popup(frame)
+        if refused or after is None or time.monotonic() > deadline:
+            break
+        now_shown = read_field(frame)
+        if _keyboard_header(frame) != header or (now_shown is not None and _fold_field(now_shown.text) != seen):
+            return frame, f"{note}. Another keyboard is open now"
+        dev.sleep(0.1)
+    if not refused and after is None:
+        return frame, note
+    dev.last_shown_frame = frame
+    if refused:
+        words = render_text(read_screen(frame).lines).replace("\n", " ")
+        why = f"the Flipper did not accept it: {words}"
+    else:
+        why = f"the keyboard is still open after {_SAVE_WAIT_S:g} s; the text may be too short for this field"
+    raise ToolError(f"Typed {text!r}, but {why}. Call type_text again with another text (not BACK: that closes the dialog).")
+
+
+def _fold_field(text: str) -> str:
+    """For comparing what the field shows: also two apostrophes look like a double quote."""
+    return fold_text(text.replace("''", '"'))
+
+
+def _keyboard_header(frame: ScreenFrame) -> str:
+    """The title above the text field."""
+    return " ".join(t.text for t in read_screen(frame).lines if t.baseline <= 11)
+
+
+def _shows_popup(frame: ScreenFrame) -> bool:
+    """The keyboard's own message (``validator_text``) covers it: its double frame is at (8, 8)-(119, 57)."""
+    grid = frame._normal_grid()
+    if len(grid) != 64:
+        return False
+    outer = all(grid[8][x] and grid[57][x] for x in range(12, 116))
+    return outer and all(grid[9][x] and grid[56][x] for x in range(13, 115))
+
+
+def _check_blind_typing(dev: FlipperDevice, no_tx: bool) -> None:
+    """Typing without a recognised keyboard presses OK dozens of times: not where OK or arrows can send."""
+    if no_tx:
+        raise ToolError(f"Refused to type without a recognised keyboard: the presses could transmit. {_NO_TX}")
+    try:
+        _check_dpad_transmitter(dev, [])
+        _check_infrared_ok(dev, [])
+    except ToolError as exc:
+        raise ToolError(
+            f"Refused to type blindly: {str(exc).partition('.')[0]}. If a keyboard is really open, use its keys with "
+            "navigate (with confirm=true after asking the user)."
+        ) from None
+
+
+def _check_keyboard_screen(dev: FlipperDevice) -> ScreenFrame:
     """Refuse type_text / type_hex (ToolError) while a "Send" softkey is on screen.
 
     Both press OK and the arrow keys blindly; on a Send screen instead of the expected keyboard
@@ -1617,7 +1831,7 @@ def _check_keyboard_screen(dev: FlipperDevice) -> None:
     """
     frame = dev.wait_for_idle(quiet=_IDLE_QUIET_S, timeout=_SEND_CHECK_SETTLE_S)
     if find_send_softkey(frame) is None:
-        return
+        return frame
     dev.last_shown_frame = frame
     raise ToolError(
         f"Refused to type: no keyboard is on screen but {_SEND_RISK}. Nothing was pressed. Open the "
@@ -1637,19 +1851,22 @@ def _arrows_may_transmit(dev: FlipperDevice) -> bool:
     """
     try:
         fork = dev.firmware_fork()
+    except (FlipperCancelled, FlipperDisconnected):
+        raise
     except FlipperError as exc:
         logger.debug("firmware fork unknown for the arrow-key check: %s", exc)
         return True
-    return fork.strip().lower() != "official"
+    return fork_of(fork).custom_buttons
 
 
 def _arrow_sends(frame: ScreenFrame) -> bool:
     """``True`` on a saved key's "Send" screen (custom-button firmware transmits on arrows there).
 
-    Read RAW also shows "Send", but next to a left softkey ("Erase" / "New"); its arrows only
-    erase, save or open a menu, so they stay allowed.
+    Read RAW also shows "Send", but next to a left softkey ("Erase" / "New"), and a signal just
+    received by Read shows it next to "Save" on the right; there arrows only erase, save, browse or
+    open a menu, so they stay allowed.
     """
-    return find_send_softkey(frame) is not None and not has_left_softkey(frame)
+    return find_send_softkey(frame) is not None and not has_left_softkey(frame) and not has_right_softkey(frame)
 
 
 def _check_arrow_send(dev: FlipperDevice, key: str, done: list[NavAction]) -> bool:
@@ -1671,6 +1888,29 @@ def _check_arrow_send(dev: FlipperDevice, key: str, done: list[NavAction]) -> bo
     )
 
 
+def _held_note(dev: FlipperDevice) -> str:
+    """For the result: which keys are still down (after ``press:``)."""
+    keys = sorted(dev.held_keys)
+    if not keys:
+        return ""
+    return f"; still held down: {', '.join(keys)} (finish with {' '.join('release:' + k for k in keys)})"
+
+
+@contextmanager
+def _releasing_keys(dev: FlipperDevice, keep: set[str]) -> Iterator[None]:
+    """When the block fails or is cancelled, release the keys it left down (all but ``keep``).
+
+    A raw ``press:ok`` whose ``release:ok`` never comes would keep the radio transmitting.
+    """
+    try:
+        yield
+    except BaseException as exc:
+        released = dev.release_keys(sorted(dev.held_keys - keep))
+        if released and isinstance(exc, ToolError):
+            raise type(exc)(f"{exc} Released the key(s) still held down: {', '.join(released)}.") from None
+        raise
+
+
 def _exec_actions(
     dev: FlipperDevice, actions: list[NavAction], *, guard_send: bool = False, frame: ScreenFrame | None = None
 ) -> None:
@@ -1687,15 +1927,25 @@ def _exec_actions(
     Stops with :class:`FlipperCancelled` (after releasing a held key) when the call is cancelled.
     """
     # None = unknown; False = checked, no arrow-sending screen since (arrows do not open one).
+    latest = dev.latest_frame
     if frame is not None:
         arrow_risk: bool | None = _arrow_sends(frame)
+    elif latest is not None and _arrow_sends(latest):
+        arrow_risk = None  # it came up without a key press, or after the last look
     elif dev.no_arrow_send_at is not None and dev.no_arrow_send_at == dev.inputs_sent:
         arrow_risk = False
     else:
         arrow_risk = None
     arrows_tx: bool | None = None  # _arrows_may_transmit, asked once per call when needed
+    # On the desktop an arrow can be a shortcut that opens a saved key (Momentum keybinds), so the
+    # first arrow while no app is known to run does not count as harmless for the next one.
+    arrows_scroll = dev.app_seen is not None and (dev.app_seen_at or 0.0) > dev.last_back_at
+    if arrows_scroll and guard_send and any(a.key in _ARROWS for a in actions):
+        arrows_scroll = dev.app_is_locked()  # it may have been closed on the Flipper
     ir_checked = False  # the running app was checked since the last key that may change it
-    with dev.transport.lock:
+    pad_checked = False  # the same for apps that send on every key
+    held_before = set(dev.held_keys)
+    with dev.transport.lock, _releasing_keys(dev, held_before):
         for i, action in enumerate(actions):
             dev.check_cancelled()
             if action.kind == "wait":
@@ -1703,6 +1953,9 @@ def _exec_actions(
                 continue
             assert action.key is not None
             try:
+                if guard_send and action.key != "back" and action.kind != "release" and not pad_checked:
+                    _check_dpad_transmitter(dev, actions[:i])
+                    pad_checked = True
                 if guard_send and _may_transmit(action):
                     _check_send_softkey(dev, actions[:i])
                     if not ir_checked:
@@ -1717,12 +1970,17 @@ def _exec_actions(
                 done = actions[:i]
                 ran = f" Steps already executed: {_describe_actions(done)}." if done else " Nothing was pressed."
                 raise HeavyAppRefused(f"{exc} (This step needed a look at the screen.){ran}") from None
+            dev.check_cancelled()  # the checks above take a moment
             dev.press(action.key, action.kind, hold_ms=action.ms)
             if action.key not in _ARROWS:
                 arrow_risk = None
-                ir_checked = False
-            elif arrow_risk is False:  # arrows do not open a saved key's Send screen
-                dev.no_arrow_send_at = dev.inputs_sent
+                ir_checked = pad_checked = False
+                arrows_scroll = arrows_scroll and action.key != "back"
+            elif arrow_risk is False:
+                if arrows_scroll:  # in an app or menu arrows do not open a saved key's Send screen
+                    dev.no_arrow_send_at = dev.inputs_sent
+                else:
+                    arrow_risk, arrows_scroll = None, True
             nxt = actions[i + 1] if i + 1 < len(actions) else None
             if nxt is not None and nxt.kind != "wait":
                 dev.sleep(_PRESS_GAP_S)
@@ -1739,8 +1997,51 @@ def _is_infrared_app(name: str) -> bool:
     return any(part in letters for part in ("infrared", "irremote", "xremote"))
 
 
+#: :func:`_infrared_app`: an app runs, but asking for its name failed.
+_UNIDENTIFIED_APP = "?"
+
+
+def _is_dpad_transmitter(name: str) -> bool:
+    """``True`` for apps in which every key but BACK sends a saved signal (Sub-GHz Remote)."""
+    letters = _letters(name)
+    return "subghzremote" in letters or "subrem" in letters
+
+
+def _check_dpad_transmitter(dev: FlipperDevice, done: list[NavAction]) -> None:
+    """Refuse (ToolError) any key but BACK in Sub-GHz Remote: each sends the .sub file bound to it.
+
+    Only its remote view is drawn upright (vertical); the file browser and menus are not. So an app
+    of unknown name is asked for only on an upright screen (over USB), and refused there over
+    Bluetooth, which cannot tell the name.
+    """
+    name = dev.app_seen if (dev.app_seen_at or 0.0) > dev.last_back_at else None
+    unknown = name is None or name == UNKNOWN_APP
+    if not unknown and not _is_dpad_transmitter(name or ""):
+        return
+    seen = dev.last_shown_frame if dev.is_ble else dev.latest_frame
+    if unknown and (seen is None or seen.width > seen.height):
+        return
+    frame = dev.wait_for_idle(quiet=_IDLE_QUIET_S, timeout=_SEND_CHECK_SETTLE_S)
+    if frame.width > frame.height:
+        return
+    if unknown:
+        if not dev.app_is_locked():
+            return
+        name = dev.app_seen if dev.is_ble or dev.rpc_app_active else dev.running_app()
+        if name and name != UNKNOWN_APP and not _is_dpad_transmitter(name):
+            return
+        if not name or name == UNKNOWN_APP:
+            name = "an app of unknown name with an upright screen (Sub-GHz Remote looks like this; open apps with app_start)"
+    ran = f" Steps already executed: {_describe_actions(done)}." if done else " Nothing was pressed."
+    raise ToolError(
+        f"Refused to press the key: {name} is running, and in Sub-GHz Remote every key but BACK transmits the .sub "
+        f"file bound to it.{ran} Ask the user for consent, then repeat with confirm=true."
+    )
+
+
 def _infrared_app(dev: FlipperDevice) -> str | None:
-    """Name of the running app if it is known to be an Infrared app, else ``None``.
+    """Name of the running app if it is known to be an Infrared app, else ``None``
+    (:data:`_UNIDENTIFIED_APP` when the lookup failed, so the caller can stay on the safe side).
 
     One RPC (``app_lock_status``); over USB a running app whose name is unknown (opened from
     the menu) is looked up with CLI ``loader info``. Over Bluetooth such an app stays unknown.
@@ -1751,18 +2052,48 @@ def _infrared_app(dev: FlipperDevice) -> str | None:
         name = dev.app_seen
         if (name is None or name == UNKNOWN_APP) and not dev.is_ble and not dev.rpc_app_active:
             name = dev.running_app()
+    except (FlipperCancelled, FlipperDisconnected):
+        raise
     except FlipperError as exc:
-        logger.debug("running app unknown for the Infrared check: %s", exc)
-        return None
+        logger.warning("running app unknown for the Infrared check: %s", exc)
+        return _UNIDENTIFIED_APP
     return name if name and _is_infrared_app(name) else None
+
+
+#: Rows of the Infrared app's own menus (infrared_scene_start.c, _universal.c, _edit.c, all forks).
+_IR_MENU_ROWS = frozenset(
+    fold_text(row)
+    for row in (
+        "Universal Remotes", "Learn New Remote", "Learn New Remote RAW", "Saved Remotes", "GPIO Settings", "Debug RX",
+        "Debug", "TVs", "Audio", "Audio Players", "Projectors", "ACs", "Air Conditioners", "Fans", "LEDs",
+        "Digital Signs", "Monitors", "Blu-ray/DVDs", "Load from Library File",
+        "Add Button", "Rename Button", "Move Button", "Delete Button", "Rename Remote", "Delete Remote",
+    )
+)  # fmt: skip
+
+
+def _shows_ir_menu(dev: FlipperDevice) -> bool:
+    """``True`` when OK only opens a menu of the Infrared app: every row on the screen is one of its own.
+
+    A saved remote can have a button called "Audio", but not a screen full of such names.
+    """
+    frame = dev.latest_frame
+    lines = read_screen(frame).lines if frame is not None else []
+    return len(lines) >= 3 and selected_line(lines) is not None and all(fold_text(t.text) in _IR_MENU_ROWS for t in lines)
 
 
 def _check_infrared_ok(dev: FlipperDevice, done: list[NavAction]) -> None:
     """Refuse (ToolError) an OK press while an Infrared app runs: OK on a remote's button sends at once."""
     name = _infrared_app(dev)
-    if name is None:
+    if name is None or (name != _UNIDENTIFIED_APP and _shows_ir_menu(dev)):
         return
     ran = f" Steps already executed: {_describe_actions(done)}." if done else " Nothing was pressed."
+    if name == _UNIDENTIFIED_APP:
+        raise ToolError(
+            "Refused to press OK: an app is running and the Flipper did not say which. In the Infrared app OK on a "
+            f"remote's button sends IR at once.{ran} Try again; if it keeps failing look at the screen, and if it "
+            "is not a remote's button list repeat with confirm=true."
+        )
     raise ToolError(
         f"Refused to press OK: the {name} app is running, and OK on a remote's button (a saved remote, "
         "Universal Remotes) sends the IR signal at once, with no 'Send' label; the server cannot tell those "
@@ -1777,6 +2108,8 @@ def _ok_retry_blocked(dev: FlipperDevice, frame: ScreenFrame) -> str | None:
         return "a 'Send' softkey is on screen and OK there transmits"
     try:
         name = dev.running_app()
+    except (FlipperCancelled, FlipperDisconnected):
+        raise
     except FlipperError as exc:
         logger.debug("running app unknown for the OK retry: %s", exc)
         name = None
@@ -1856,6 +2189,184 @@ def _ensure_writable(dev: FlipperDevice, path: str, overwrite: bool) -> bool:
     return True
 
 
+def _confirm_sensitive(path: str, overwrite: bool, confirm: bool) -> None:
+    """Replacing the Flipper's own configuration (lock, PIN, app settings) needs the user's consent."""
+    if overwrite and _is_sensitive(path):
+        _require_confirm(confirm, f"replace {path}, which holds settings of the Flipper")
+
+
+def _is_sensitive(path: str) -> bool:
+    """``True`` for a file of the Flipper's own configuration."""
+    lowered = path.lower().rstrip("/") + "/"
+    name = lowered.rstrip("/").rsplit("/", 1)[-1]
+    # Current firmware keeps /int in the hidden folder .int of the SD card (storage_processing.c).
+    return (
+        lowered.startswith(("/int/", "/ext/.int/", "/any/.int/"))
+        or name.endswith(".settings")
+        or name.startswith(("keystore", "setting_user"))
+    )
+
+
+def _is_unfinished(dev: FlipperDevice, path: str, old_size: int, data: bytes) -> bool:
+    """The Flipper file ``path`` is the beginning of ``data``: a copy that was cut off by a lost link.
+
+    Replacing it loses nothing.
+    """
+    return old_size < len(data) and dev.storage_md5(path) == hashlib.md5(data[:old_size]).hexdigest()
+
+
+def _put_remote(
+    dev: FlipperDevice,
+    path: str,
+    data: bytes,
+    overwrite: bool,
+    progress: Callable[[int, int], None] | None = None,
+) -> dict[str, Any]:
+    """Write ``data`` to ``path`` (replacing safely, creating folders); return the result fields."""
+    path = path.rstrip("/") or path
+    old = None if overwrite else dev.storage_stat(path)
+    if old is not None and old.get("type") == "file" and _is_unfinished(dev, path, int(old.get("size") or 0), data):
+        overwrite = True
+    replaced = _ensure_writable(dev, path, overwrite)
+    if replaced:
+        _replace_remote(dev, path, data, progress)
+    else:
+        parent = path.rpartition("/")[0]
+        if parent.count("/") > 1 and dev.storage_stat(parent) is None:
+            _make_dirs(dev, parent)
+        _write_new(dev, path, data, progress)
+    return {"bytes_written": len(data), "replaced": replaced}
+
+
+def _write_new(
+    dev: FlipperDevice, path: str, data: bytes, progress: Callable[[int, int], None] | None = None
+) -> None:
+    """Write a file that does not exist yet; when the Flipper refuses (card full), leave no part of it."""
+    try:
+        dev.storage_write(path, data, progress=progress)
+    except RpcError:
+        with suppress(FlipperError):
+            dev.storage_delete(path)
+        raise
+
+
+def _upload_dir(
+    dev: FlipperDevice,
+    src: Path,
+    items: list[UploadItem],
+    problems: list[tuple[str, str]],
+    remote_dir: str,
+    *,
+    overwrite: bool,
+    confirm: bool,
+    max_files: int,
+    progress: _ProgressReporter,
+) -> dict[str, Any]:
+    """Copy ``items`` (from :func:`~flipper_zero_mcp.hostfiles.walk_local`) to ``remote_dir``."""
+    st = dev.storage_stat(remote_dir) if remote_dir.strip("/").count("/") else {"type": "dir"}
+    if st is not None and st.get("type") != "dir":
+        raise ToolError(f"{remote_dir} is a file; give a folder")
+    files: list[dict[str, Any]] = [{"path": rel, "status": "error", "error": why} for rel, why in problems]
+    folders: dict[str, dict[str, dict[str, Any]] | None] = {}  # remote folder -> its entries, None = missing
+
+    def existing(path: str) -> dict[str, Any] | None:
+        folder, _, name = path.rpartition("/")
+        if folder not in folders:
+            try:
+                folders[folder] = {str(e["name"]).lower(): e for e in dev.storage_list(folder)}
+            except RpcError as exc:
+                if exc.status != 7:  # ERROR_STORAGE_NOT_EXIST
+                    raise
+                folders[folder] = None
+        entries = folders[folder]
+        return None if entries is None else entries.get(name.lower())  # FAT names ignore case
+
+    names: dict[str, str] = {}
+    for item in list(items):  # FAT ignores case: the second of two such files would replace the first
+        first = names.setdefault(item.rel.lower(), item.rel)
+        if first != item.rel:
+            items = [i for i in items if i is not item]
+            why = f"the Flipper's card cannot tell this name from {first!r}"
+            files.append({"path": item.rel, "size": item.size, "status": "error", "error": why})
+    copied = skipped = done = 0
+    remaining = 0
+    total = sum(item.size for item in items)
+    for number, item in enumerate(items, 1):
+        target = f"{remote_dir}/{item.rel}"
+        dev.check_cancelled()
+        if item.size > _MAX_TRANSFER_BYTES:
+            files.append({"path": item.rel, "size": item.size, "status": "error", "error": "too large"})
+            continue
+        old = existing(target)
+        try:
+            data = item.path.read_bytes()
+        except OSError as exc:
+            files.append({"path": item.rel, "size": item.size, "status": "error", "error": _explain(exc)})
+            continue
+        if old is not None:
+            if old.get("type") == "dir":
+                files.append({"path": item.rel, "status": "error", "error": "a Flipper folder has this name"})
+                continue
+            if int(old.get("size") or 0) == len(data) and _same_content(dev, target, data):
+                skipped += 1
+                done += item.size
+                continue
+            if not overwrite and not _is_unfinished(dev, target, int(old.get("size") or 0), data):
+                files.append({"path": item.rel, "size": item.size, "status": "conflict", "flipper_size": old.get("size")})
+                continue
+            if overwrite and not confirm and _is_sensitive(target):
+                why = "holds settings of the Flipper: ask the user, then repeat with confirm=true"
+                files.append({"path": item.rel, "size": item.size, "status": "conflict", "note": why})
+                continue
+        if copied >= max_files:
+            remaining += 1
+            continue
+        progress.report(done, total, f"{number}/{len(items)} {item.rel}", force=True)
+        cb = progress.bytes_callback(item.rel, done, total)
+        try:
+            if old is not None:
+                _replace_remote(dev, target, data, cb)
+            else:
+                folder = target.rpartition("/")[0]
+                if folders[folder] is None:
+                    _make_dirs(dev, folder)
+                    folders[folder] = {}
+                _write_new(dev, target, data, cb)
+        except RpcError as exc:
+            files.append({"path": item.rel, "size": item.size, "status": "error", "error": _explain(exc)})
+            continue
+        copied += 1
+        done += item.size
+        files.append({"path": item.rel, "size": item.size, "status": "uploaded"})
+    progress.report(total, total, "done", force=True)
+    return {
+        "local_dir": str(src.resolve()),
+        "remote_dir": remote_dir,
+        "matched": len(items),
+        "uploaded": copied,
+        "skipped_identical": skipped,
+        **_file_report(files, "uploaded"),
+        "remaining": remaining,
+    }
+
+
+def _file_report(files: list[dict[str, Any]], done: str) -> dict[str, Any]:
+    """Counts and the file list of a folder copy: every problem, but only the first copied files."""
+    files.sort(key=lambda f: str(f["path"]))
+    ok = [f for f in files if f["status"] == done]
+    shown = ok[:_FILES_SHOWN]
+    bad = [f for f in files if f["status"] != done]
+    report: dict[str, Any] = {
+        "conflicts": sum(1 for f in bad if f["status"] == "conflict"),
+        "errors": sum(1 for f in bad if f["status"] == "error"),
+        "bytes": sum(int(f["size"]) for f in ok),
+        "files": sorted(bad[: 4 * _FILES_SHOWN] + shown, key=lambda f: str(f["path"])),
+    }
+    if len(shown) + len(bad[: 4 * _FILES_SHOWN]) < len(files):
+        report["files_note"] = f"{len(files)} files in all; only the first of each kind are listed"
+    return report
+
+
 def _name_matches(name: str, glob: str | None, newer_than: str | None) -> bool:
     """``glob`` (case-insensitive shell pattern) and ``newer_than`` (``name > newer_than``) filters."""
     if glob is not None and not fnmatch.fnmatchcase(name.lower(), glob.lower()):
@@ -1872,7 +2383,7 @@ def _select_entries(
     reverse: bool = False,
 ) -> list[dict[str, Any]]:
     """Filter and order a storage listing (``sort``: none / name / size)."""
-    selected = [e for e in entries if _name_matches(str(e.get("name", "")), glob, newer_than)]
+    selected = [e for e in entries if _name_matches(str(e.get("match", e.get("name", ""))), glob, newer_than)]
     if sort == "name":
         selected.sort(key=lambda e: str(e.get("name", "")))
     elif sort == "size":
@@ -1935,9 +2446,19 @@ class _DirItem:
 
 
 def _walk_remote(
-    dev: FlipperDevice, remote_dir: str, *, glob: str | None, newer_than: str | None, recursive: bool
+    dev: FlipperDevice,
+    remote_dir: str,
+    *,
+    glob: str | None,
+    newer_than: str | None,
+    recursive: bool,
+    rejected: list[tuple[str, str]] | None = None,
 ) -> list[_DirItem]:
-    """Files under ``remote_dir`` whose names pass the filters, sorted by relative path."""
+    """Files under ``remote_dir`` whose names pass the filters, sorted by relative path.
+
+    With ``rejected``, names that cannot be used on this computer are left out and reported there
+    as ``(relative path, problem)``.
+    """
     items: list[_DirItem] = []
     pending = [("", remote_dir)]
     while pending:
@@ -1948,6 +2469,9 @@ def _walk_remote(
             if name in ("", ".", ".."):
                 continue
             rel = f"{rel_dir}/{name}" if rel_dir else name
+            if rejected is not None and (problem := local_name_problem(name)):
+                rejected.append((rel, problem))
+                continue
             if entry.get("type") == "dir":
                 if recursive:
                     pending.append((rel, f"{prefix}/{name}"))
@@ -1955,6 +2479,43 @@ def _walk_remote(
                 items.append(_DirItem(f"{prefix}/{name}", rel, int(entry.get("size") or 0)))
     items.sort(key=lambda i: i.rel)
     return items
+
+
+def _same_content(dev: FlipperDevice, remote: str, local: bytes) -> bool:
+    """The Flipper file ``remote``, known to have the size of ``local``, holds the same bytes."""
+    return dev.storage_md5(remote) == hashlib.md5(local).hexdigest()
+
+
+def _replace_remote(dev: FlipperDevice, path: str, data: bytes, progress: Callable[[int, int], None] | None = None) -> None:
+    """Replace an existing Flipper file so that a dropped link never leaves half of it.
+
+    The new content goes to ``<path>.mcp-tmp``, is verified by MD5 and renamed over the file.
+    """
+    tmp = path + _FF_TMP_SUFFIX
+    try:
+        dev.storage_write(tmp, data, progress=progress)
+        if not _same_content(dev, tmp, data):
+            raise ToolError(f"verifying {tmp} failed (MD5 differs); {path} was not changed")
+    except (ToolError, FlipperError):
+        with suppress(FlipperError):  # e.g. the SD card is full: do not leave the partial copy
+            dev.storage_delete(tmp)
+        raise
+    try:
+        dev.storage_rename(tmp, path, overwrite=True)
+    except (RpcError, FlipperTimeout) as exc:
+        # Official firmware and Unleashed delete the old file, copy and delete the source: a full
+        # card can stop them in the middle.
+        raise ToolError(
+            f"{exc}. The complete new content is in {tmp}; {path} may be missing or cut off now. Free some space (is the "
+            f"SD card full?), then rename it: storage_rename({tmp!r}, {path!r}, overwrite=true, confirm=true)."
+        ) from exc
+
+
+def _make_dirs(dev: FlipperDevice, path: str) -> None:
+    """Create ``path`` and its missing parents."""
+    parts = [p for p in path.split("/") if p]
+    for i in range(2, len(parts) + 1):  # parts[0] is the storage root
+        dev.storage_mkdir("/" + "/".join(parts[:i]))
 
 
 def _write_local(dst: Path, data: bytes) -> None:
@@ -2083,7 +2644,10 @@ def _connection_summary(dev: FlipperDevice) -> dict[str, Any]:
 
 
 def create_server(
-    device_factory: Callable[[], FlipperDevice] | None = None, *, ble: BleBackend | None = None
+    device_factory: Callable[[], FlipperDevice] | None = None,
+    *,
+    ble: BleBackend | None = None,
+    policy: ToolPolicy | None = None,
 ) -> MCPServer[Any]:
     """Create the ``flipper`` MCP server.
 
@@ -2091,8 +2655,26 @@ def create_server(
         device_factory: returns an opened USB :class:`FlipperDevice`; tests inject one backed by
             the fake Flipper. Default: :meth:`FlipperDevice.open` on ``FLIPPER_ZERO_PORT`` (or auto-detect).
         ble: Bluetooth operations (connect, scan, pair, unpair); tests inject fakes.
+        policy: which tools to offer and whether they may transmit (default: from the environment).
     """
     manager = DeviceManager(device_factory, ble=ble)
+    policy = policy if policy is not None else ToolPolicy.from_env()
+
+    def _require_transmit(confirm: bool, what: str) -> None:
+        """Like :func:`_require_confirm` for anything that sends or emulates; refused by FLIPPER_ZERO_NO_TX."""
+        if policy.no_tx:
+            raise ToolError(f"Refused: {what}. {_NO_TX}")
+        _require_confirm(confirm, what)
+
+    @contextmanager
+    def _explaining_no_tx() -> Iterator[None]:
+        """The Send-screen refusals offer confirm=true; say that it does not help when sending is off."""
+        try:
+            yield
+        except ToolError as exc:
+            if policy.no_tx and "confirm=true" in str(exc) and not isinstance(exc, HeavyAppRefused):
+                raise ToolError(f"{exc} But confirm=true does not help here. {_NO_TX}") from None
+            raise
 
     @asynccontextmanager
     async def lifespan(_server: MCPServer[Any]) -> AsyncIterator[DeviceManager]:
@@ -2104,7 +2686,7 @@ def create_server(
     mcp: MCPServer[Any] = MCPServer(
         SERVER_NAME,
         title="Flipper Zero",
-        instructions=INSTRUCTIONS,
+        instructions=f"{INSTRUCTIONS}\n{note}\n" if (note := policy.note()) else INSTRUCTIONS,
         version=__version__,
         lifespan=lifespan,
         log_level=_log_level_name(),
@@ -2115,9 +2697,49 @@ def create_server(
     act = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
     destructive = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False)
 
+    def tool(annotations: ToolAnnotations) -> Callable[[F], F]:
+        """``mcp.tool`` with the tool's ``_meta`` hints; leaves out what the policy excludes."""
+
+        def register(fn: F) -> F:
+            name = fn.__name__
+            if policy.offers(name, read_only_hint=bool(annotations.read_only_hint)):
+                # cleandoc: before Python 3.13 a docstring keeps its indentation, 8 KB over all tools.
+                mcp.tool(description=inspect.cleandoc(fn.__doc__ or ""), annotations=annotations, meta=tool_meta(name))(fn)
+            return fn
+
+        return register
+
+    # ------------------------------------------------------------------ guide
+
+    @tool(annotations=ro)
+    async def flipper_guide(
+        topic: Annotated[
+            Literal[
+                "index", "screen", "files", "subghz", "infrared", "nfc_rfid", "apps", "bluetooth", "recovery", "cli",
+                "firmware",
+            ],
+            Field(description="Page to read; index lists them."),
+        ] = "index",
+    ) -> str:
+        """Read the manual of this server: procedures, limits and dangers per area.
+
+        Read the page of an area before the first work in it: subghz (capture, identify, transmit), infrared,
+        nfc_rfid, bluetooth (pairing, crash risk), apps (.fap, RPC mode, memory), recovery (crash, update, busy
+        port), screen, files, cli, firmware (fork differences). Needs no Flipper.
+        """
+        return guide_index() if topic == "index" else guide_text(topic)
+
+    def _guide_resource(topic: str) -> Callable[[], str]:
+        return lambda: guide_text(topic)
+
+    for _name, _topic in TOPICS.items():
+        mcp.resource(
+            f"flipper://guide/{_name}", name=f"guide-{_name}", description=_topic.summary, mime_type="text/markdown"
+        )(_guide_resource(_name))
+
     # ------------------------------------------------------------------ connection
 
-    @mcp.tool(annotations=ro)
+    @tool(annotations=ro)
     async def flipper_list_ports() -> list[dict[str, Any]]:
         """List Flipper Zero USB serial ports detected on this computer.
 
@@ -2139,7 +2761,7 @@ def create_server(
             for p in ports
         ]
 
-    @mcp.tool(annotations=act)
+    @tool(annotations=act)
     async def flipper_connect(
         port: Annotated[
             str | None,
@@ -2163,7 +2785,7 @@ def create_server(
         await manager.connect(port, ble_address)
         return await manager.call(_connection_summary, idempotent=True)
 
-    @mcp.tool(annotations=act)
+    @tool(annotations=act)
     async def flipper_disconnect() -> str:
         """Close the connection: the serial port (for example so qFlipper can use it) or the
         Bluetooth link (so the phone app can connect; the Flipper accepts one at a time).
@@ -2174,20 +2796,15 @@ def create_server(
         await manager.close()
         return "Disconnected." if was else "Was not connected."
 
-    @mcp.tool(annotations=ro)
+    @tool(annotations=ro)
     async def flipper_ble_scan(
         timeout_s: Annotated[float, Field(ge=1, le=30, description="How long to scan, in seconds.")] = 5.0,
     ) -> dict[str, Any]:
         """Find Flippers over Bluetooth LE: advertising ones nearby plus those paired with this computer.
 
-        Each entry has `address` (pass it to flipper_ble_pair / flipper_connect(ble_address=...)),
-        `name` (official firmware: 'Flipper <name>', Momentum: the bare name), `rssi` (dBm; null
-        = paired but not heard: connected elsewhere, out of range, or the computer still holds a link
-        another program opened, e.g. right after a reconnect; flipper_connect still works then
-        unless that program is still using the Flipper), `color` and `bonded` (paired with this
-        computer). Flippers are recognised by their address (80:E1:26:...) or advertised service, never by name. A Flipper connected to another device (e.g. the
-        phone app) does not advertise; one switched to a BLE remote/keyboard app uses another
-        address. Advertising slows down a minute after the last disconnect: scan 5 s or more.
+        Each entry has `address` (for flipper_ble_pair / flipper_connect(ble_address=...)), `name`, `rssi`
+        (null = paired but not heard), `color` and `bonded` (paired with this computer). A Flipper that is
+        connected to another device (the phone app) does not advertise. Scan 5 s or more.
         """
         try:
             found = await anyio.to_thread.run_sync(manager.ble.scan, timeout_s)
@@ -2231,14 +2848,20 @@ def create_server(
         if manager.pairing is session:
             manager.pairing = None
         if session.error is not None:
-            raise ToolError(f"Pairing with {session.address} failed: {_explain(session.error)}")
+            hint = ""
+            if session.asked.is_set() or source == "given":
+                hint = (
+                    " After a wrong code the Flipper refuses new attempts for some seconds: wait 10 s, call "
+                    f"flipper_ble_pair(address='{session.address}') again and use the new code."
+                )
+            raise ToolError(f"Pairing with {session.address} failed: {_explain(session.error)}{hint}")
         return [
             f"Paired with {session.address} (code {source}). Connect with flipper_connect(ble_address="
             f"'{session.address}'), or set FLIPPER_ZERO_TRANSPORT=ble and FLIPPER_ZERO_BLE_ADDRESS="
             f"{session.address} for the server."
         ]
 
-    @mcp.tool(annotations=act)
+    @tool(annotations=act)
     async def flipper_ble_pair(
         address: Annotated[str, Field(description="Bluetooth address of the Flipper (AA:BB:CC:DD:EE:FF, see flipper_ble_scan).")],
         pin: Annotated[
@@ -2251,17 +2874,12 @@ def create_server(
     ) -> list[Image | str]:
         """Pair (bond) this computer with a Flipper over Bluetooth: needed once before connecting.
 
-        The Flipper must have Bluetooth on and no other device connected (close the phone app).
-        Pairing shows a new random 6-digit code on the Flipper each attempt, valid about 30 s.
-        - First call without `pin`: starts pairing. If the same Flipper is connected over USB,
-          the code is read from its screen and pairing completes in this call. Otherwise the call
-          returns while the Flipper shows the code (with the USB screen when it could not be read
-          automatically): get the code (ask the user, or read it) and call again with `pin`
-          within about 25 s.
-        - Call with `pin`: finishes the pairing waiting for that code.
-        If it fails (wrong or late code) call again without `pin` for a new code. Pairing can also
-        be done in the OS (Windows: Settings > Bluetooth & devices > Add device; Linux:
-        bluetoothctl). Momentum lists the Flipper under its bare name.
+        Bluetooth must be on and the phone app closed. The Flipper shows a new 6-digit code per attempt.
+        - Without `pin`: starts pairing. If the same Flipper is on USB, the code is read from its screen and
+          the call finishes the pairing. Otherwise it returns while the code is shown: ask the user for it
+          and call again with `pin` within about 25 s.
+        - With `pin`: finishes the pairing that waits for the code.
+        After a wrong or late code wait 10 s, then call again without `pin`.
         """
         try:
             addr = _normalize_address(address)
@@ -2328,17 +2946,15 @@ def create_server(
                 return _screen_result(device, frame, note=text)
         return [text]
 
-    @mcp.tool(annotations=destructive)
+    @tool(annotations=destructive)
     async def flipper_ble_unpair(
         address: Annotated[str, Field(description="Bluetooth address of the Flipper (AA:BB:CC:DD:EE:FF).")],
         confirm: Confirm = False,
     ) -> str:
         """Remove this computer's Bluetooth pairing with a Flipper. Requires confirm=true.
 
-        Use it when a pairing went stale (e.g. after 'Unpair All Devices' on the Flipper or a
-        firmware update: connecting then fails although the OS lists the Flipper as paired), then
-        pair again with flipper_ble_pair. The Flipper keeps its own key until Settings >
-        Bluetooth > Unpair All Devices; pairing again works anyway.
+        For a pairing that went stale (the OS lists the Flipper as paired but connecting fails); then pair
+        again with flipper_ble_pair.
         """
         try:
             addr = _normalize_address(address)
@@ -2353,7 +2969,7 @@ def create_server(
             raise ToolError(_explain(exc)) from exc
         return f"Removed the pairing with {addr} on this computer."
 
-    @mcp.tool(annotations=act)
+    @tool(annotations=act)
     async def wait_for_device(
         timeout_s: Annotated[
             float, Field(gt=0, le=900, description="How long to wait for the Flipper to come back, in seconds.")
@@ -2361,15 +2977,9 @@ def create_server(
     ) -> dict[str, Any]:
         """Wait until the Flipper is reachable again, then report it (firmware, commit, uptime).
 
-        Use after a firmware update (fbt flash_usb_full / selfupdate: the updater runs for a few
-        minutes and the port disappears), a reboot or a crash. The port is matched by USB IDs and
-        serial number FLIP_<name> (Windows names it "USB Serial Device" or "Martel USB to
-        Serial"). Compare firmware_commit with the build you flashed. After an update the screen
-        shows the update result (e.g. "Momentum firmware Updated") until OK is pressed.
-        A program holding the port (fbt, scripts/selfupdate.py, a serial monitor) fails at once
-        with "in use by another program"; this server's own connection is closed first.
-        Over Bluetooth it waits until the Flipper accepts the connection again; the uptime is
-        not available there (no CLI).
+        Use after a firmware update (the port is gone for minutes: timeout_s=300), a reboot or a crash.
+        Compare firmware_commit with the build you flashed; after an update the screen shows the result until
+        OK is pressed. Over Bluetooth there is no uptime.
         """
         await manager.close()
         await manager.wait_for(timeout_s)
@@ -2388,32 +2998,14 @@ def create_server(
 
         return await manager.call(report, idempotent=True)
 
-    @mcp.tool(annotations=ro)
+    @tool(annotations=ro)
     async def flipper_status() -> dict[str, Any]:
-        """Overview of the device: connected?, transport (usb/ble), port, link mode, desktop lock,
-        running app, battery.
+        """Overview: connected?, transport, firmware, lock, running app, battery, uptime. Good first call.
 
-        Good first call in a session. If no Flipper is connected it returns `connected: false`
-        with the reason instead of failing. `uptime_s` is the time since boot; after the link
-        dropped, `last_reconnect` says whether the Flipper rebooted meanwhile (crash, reboot,
-        update). It describes the most recent dropped link and stays until the next one: `at`
-        (local time) and `age_s` say when it was taken, `transport` the link it was measured
-        on, and its `uptime_s` is the value from that moment. flipper_connect,
-        wait_for_device, reboot and flipper_disconnect open the link without a new report;
-        the old one then carries `reopened_since: true` and is not about the current
-        connection. Note: finding the running app's name briefly switches
-        to the CLI (the screen stream restarts afterwards) — except while an RPC-mode app runs
-        (app_start args='RPC'): leaving RPC would close that app, so its name is taken from
-        app_start instead. Over Bluetooth (no CLI) uptime_s is omitted and a running app not
-        started by app_start is reported as '(unknown app)'; last_reconnect.rebooted is then
-        'likely' when an app that ran before the link dropped is gone ('unlikely' if one still
-        runs, null if no app was known to run). When no app runs after a Bluetooth reconnect,
-        one screenshot looks for the "Flipper crashed and was rebooted" screen: then
-        rebooted is true and crash_reason names the reason. `last_crash` ({seen_at,
-        reason_text}) appears once any screenshot the server took showed that screen
-        (reason_text: the reason read from the screen, such as 'out of memory' or
-        'furi_check failed'; null when the server could not read it. The screen's font draws
-        I and l alike, so a capital I can come back as l).
+        Without a Flipper it returns `connected: false` with the reason. `last_reconnect` describes the last
+        dropped link and whether the Flipper rebooted (see its `note`; with `reopened_since: true` it is not
+        about the current connection). `last_crash` appears once a "Flipper crashed and was rebooted" screen was
+        seen. Details: flipper_guide('recovery').
         """
         try:
             await manager.call(lambda _dev: None, idempotent=True)
@@ -2421,7 +3013,7 @@ def create_server(
             return {"connected": False, "error": str(exc), **manager.target()}
 
         def collect(dev: FlipperDevice) -> dict[str, Any]:
-            info = dev.device_info()
+            info = dev.fixed_info()
             power = dev.power_info()
             status: dict[str, Any] = {
                 "connected": True,
@@ -2429,7 +3021,7 @@ def create_server(
                 "port": dev.transport.port,
                 "name": info.get("hardware_name"),
                 "firmware_version": info.get("firmware_version"),
-                "locked": dev.is_locked(),
+                "locked": {"unlocked": False, "unknown": None}.get(dev.lock_state(), True),
                 "app_running": dev.app_is_locked(),
             }
             try:
@@ -2460,15 +3052,27 @@ def create_server(
 
         return await manager.call(collect, idempotent=True)
 
+    @tool(annotations=ro)
+    async def flipper_doctor() -> dict[str, Any]:
+        """Find out why the Flipper or a feature does not work: checks everything in one call.
+
+        USB port and permissions, programs that disturb it, connection, firmware, SD card, memory, clock,
+        battery, lock, rtl_433. Every problem comes with its `fix`. Works without a Flipper.
+        """
+        checks = await anyio.to_thread.run_sync(lambda: host_checks(bluetooth=manager.is_ble, port=manager.port))
+        try:
+            found = await manager.call(device_checks, idempotent=True, allow_heavy=False)
+            checks = connected(checks) + found
+        except ToolError as exc:
+            checks.append({"name": "connection", "status": "fail", "detail": str(exc)})
+        return doctor_summary(checks)
+
     # ------------------------------------------------------------------ screen & input
 
-    @mcp.tool(annotations=ro)
+    @tool(annotations=ro)
     async def screen_capture(
         scale: Scale = 4,
-        ascii: Annotated[
-            bool,
-            Field(description="Also return a text rendering (Unicode half blocks, 128 columns x 32 lines)."),
-        ] = True,
+        ascii: Ascii = None,
         fresh: Annotated[
             bool, Field(description="Force the Flipper to resend the whole frame instead of using the cache.")
         ] = False,
@@ -2476,9 +3080,8 @@ def create_server(
     ) -> list[Image | str]:
         """Capture the Flipper's 128x64 monochrome screen.
 
-        Returns a PNG (black pixels on Flipper orange) and, by default, a text rendering in which
-        every character covers 1x2 pixels ('▀' top, '▄' bottom, '█' both) — use it to read small
-        text exactly. Call this first to see where you are, and whenever unsure of the state.
+        Returns a PNG and the text on it, read exactly: '> ' marks the selected menu row, [ ] a button label.
+        Icons are only in the image. Call this first to see where you are, and whenever unsure of the state.
         """
 
         def run(dev: FlipperDevice) -> list[Image | str]:
@@ -2487,7 +3090,7 @@ def create_server(
 
         return await manager.call(run, idempotent=True, allow_heavy=allow_while_app_running)
 
-    @mcp.tool(annotations=act)
+    @tool(annotations=act)
     async def press_button(
         key: Annotated[KeyName, Field(description="Button: up, down, left, right, ok (center) or back.")],
         kind: Annotated[
@@ -2500,46 +3103,36 @@ def create_server(
         ] = "short",
         count: Annotated[int, Field(ge=1, le=50, description="How many times to repeat the press.")] = 1,
         hold_ms: Annotated[
-            int, Field(ge=0, le=_MAX_HOLD_MS, description="Hold duration in ms (only for kind='hold').")
+            int, Field(ge=0, le=_MAX_HOLD_MS, description="Keep the key down this long (ms).")
         ] = 0,
         retry_held: Annotated[
             bool,
             Field(
-                description="If a single short press inside an app leaves the screen unchanged, press once more "
-                f"as a {_HELD_TAP_MS} ms held tap (games built on flipperzero-game-engine, e.g. air_arkanoid, "
-                "ignore short presses). Set false where a second press would do harm."
+                description="If a single short press in an app changes nothing, press again as a "
+                f"{_HELD_TAP_MS} ms held tap (some games miss short presses). false = never press twice."
             ),
         ] = True,
         screenshot: Screenshot = True,
-        ascii: Ascii = True,
+        ascii: Ascii = None,
         confirm: Annotated[
             bool,
             Field(
-                description="Press OK (or an arrow key on a saved Sub-GHz key) even though a 'Send' softkey is "
-                "on screen (it transmits a radio/IR signal there). Ask the user first."
+                description="Press the key although it transmits here. Ask the user first."
             ),
         ] = False,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> list[Image | str]:
-        """Press a Flipper button like a human would, then return the resulting screen.
+        """Press one Flipper button, then return the resulting screen.
 
-        Navigation basics: on the desktop OK opens the main menu; up/down move in lists (they
-        wrap); OK selects; BACK goes back one level; left/right change values or tabs. Waits until
-        the screen stops changing before capturing. For several different presses in one call use
-        navigate. count x hold_ms may add up to at most 60 s.
-        Games built on flipperzero-game-engine read key state once per frame and miss short
-        presses; a single short press that changes nothing in an app is therefore retried as a
-        held tap (retry_held). In navigate use hold:<key>:250 for such apps. OK is never retried
-        in the Sub-GHz or an Infrared app, in an app whose name is unknown, with a 'Send' softkey
-        on screen, or over Bluetooth outside RPC-mode apps (the name remembered from app_start is
-        not trusted for this: another app may have been opened from the menus since).
-        OK while a 'Send' softkey is on screen transmits (Sub-GHz Read RAW after a recording, saved
-        Sub-GHz keys, the Infrared Learn result): it is refused unless confirm=true, and so is any
-        OK in an app known to be Infrared (its remote buttons send on OK with no 'Send' label; an
-        Infrared app opened from the menu over Bluetooth is not recognised). On Momentum, Unleashed
-        and RogueMaster the arrow keys transmit on a saved key's Send screen too and are refused
-        there in the same way (Read RAW's arrows stay allowed).
+        On the desktop OK opens the main menu; up/down move in lists (they wrap); OK selects; BACK goes back;
+        left/right change values. For several different presses use navigate. OK while a 'Send' softkey is on
+        screen, and OK in the Infrared app, transmits: it is refused unless confirm=true (ask the user), and so
+        are arrow keys on a saved Sub-GHz key's Send screen on custom firmware.
         """
+        if hold_ms > 0 and kind == "short":
+            kind = "hold"
+        if hold_ms > 0 and kind != "hold":
+            raise ToolError(f"hold_ms does not go with kind={kind!r}; use kind='hold'")
         if kind == "hold" and hold_ms <= 0:
             raise ToolError("kind='hold' needs hold_ms > 0 (e.g. 800)")
         if kind == "hold" and count * hold_ms > _MAX_TOTAL_MS:
@@ -2549,14 +3142,25 @@ def create_server(
         actions = [NavAction(kind, key, hold_ms if kind == "hold" else 0)] * count
 
         def run(dev: FlipperDevice) -> list[Image | str]:
+            with _releasing_keys(dev, set(dev.held_keys)):  # also when the call is cancelled after the press
+                return press(dev)
+
+        def press(dev: FlipperDevice) -> list[Image | str]:
             before = dev.screenshot()
-            _exec_actions(dev, actions, guard_send=not confirm, frame=before)
+            with _explaining_no_tx():
+                _exec_actions(dev, actions, guard_send=policy.no_tx or not confirm, frame=before)
             note = f"Pressed {key} ({kind}{f' {hold_ms} ms' if kind == 'hold' else ''})" + (
                 f" x{count}" if count > 1 else ""
             )
             frame = _settle(dev)
-            retry = retry_held and kind == "short" and count == 1 and frame_diff(before, frame) == 0
-            if retry and dev.app_is_locked() and key == "ok" and (blocked := _ok_retry_blocked(dev, frame)):
+            # Not after confirm=true: the user agreed to one press, and it may have transmitted.
+            retry = retry_held and not confirm and kind == "short" and count == 1 and frame_diff(before, frame) == 0
+            if retry and key in _ARROWS and (find_send_softkey(before) or find_send_softkey(frame)):
+                note += (
+                    "; the screen did not change, and the key is not retried as a held tap (a 'Send' softkey is on "
+                    "screen, where arrow keys can transmit)"
+                )
+            elif retry and dev.app_is_locked() and key == "ok" and (blocked := _ok_retry_blocked(dev, frame)):
                 note += f"; the screen did not change, and OK is not retried as a held tap ({blocked})"
             elif retry and dev.app_is_locked():
                 dev.press(key, "hold", hold_ms=_HELD_TAP_MS)
@@ -2566,56 +3170,40 @@ def create_server(
                     "engine apps miss short presses)"
                     + ("" if frame_diff(before, frame) else "; the screen still did not change")
                 )
+            note += _held_note(dev)
             if not screenshot:
                 return [note + "."]
             return _screen_result(dev, frame, ascii=ascii, note=note)
 
         return await manager.call(run, allow_heavy=allow_while_app_running)
 
-    @mcp.tool(annotations=act)
+    @tool(annotations=act)
     async def navigate(
         steps: Annotated[
             str,
             Field(
-                description="Space/comma separated steps, e.g. 'down down ok long:back hold:up:800 wait:500 "
-                "right*3'. Tokens: <key>, short:<key>, long:<key>, hold:<key>:<ms>, press:<key>, "
-                "release:<key>, wait:<ms>; append *N to repeat. Keys: up down left right ok back."
+                description="Steps separated by spaces, e.g. 'down*3 ok wait:500 long:back hold:up:800'. <key> = "
+                "short click; long:<key>; hold:<key>:<ms> (auto-repeat); press:<key> / release:<key> (half "
+                "events); wait:<ms>; *N repeats. Keys: up down left right ok back."
             ),
         ],
         screenshot: Screenshot = True,
-        ascii: Ascii = True,
+        ascii: Ascii = None,
         confirm: Annotated[
             bool,
             Field(
-                description="Allow OK steps (and arrow steps on a saved Sub-GHz key) while a 'Send' softkey is "
-                "on screen (they transmit a radio/IR signal there). Ask the user first."
+                description="Run steps although they transmit. Ask the user first."
             ),
         ] = False,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> list[Image | str]:
-        """Run a sequence of button presses and waits in one call, then return the final screen.
+        """Run a sequence of button presses and waits, then return the final screen.
 
-        Step syntax (whitespace or commas between tokens, case-insensitive):
-        - `ok`, `down`, ... : short click of that key (`short:<key>` is the same)
-        - `long:<key>`      : long press (e.g. `long:back` to leave many apps, `long:ok` for uppercase on the keyboard)
-        - `hold:<key>:<ms>` : keep the key pressed for ms milliseconds (auto-repeat, e.g. fast scrolling)
-        - `press:<key>` / `release:<key>` : raw half events
-        - `wait:<ms>`       : pause (max 10000), e.g. to let an app load
-        - suffix `*N`       : repeat a token, e.g. `down*4`
-        Example: open the 3rd main-menu entry from the desktop: `ok down*2 ok`.
-        The whole program is validated before anything is pressed (max 200 presses, waits and
-        holds together max 60 s; use wait_for_screen_change for longer waits). Prefer short
-        sequences and check the returned screen; menus may differ from what you expect.
-        Before every OK step (ok, long:ok, hold:ok, press:ok) the screen is left to settle and the
-        step is refused while a 'Send' softkey is visible, because OK there transmits (Sub-GHz Read
-        RAW after a recording, saved Sub-GHz keys, the Infrared Learn result); the steps before it
-        have run. OK steps are refused the same way while an app known to be Infrared runs (its
-        remote buttons send on OK without a 'Send' label).
-        On Momentum, Unleashed and RogueMaster the arrow keys transmit on a saved key's Send screen
-        too: the first arrow step, and the first after any other key, gets the same check.
-        confirm=true skips the checks (ask the user first). Each check looks at the screen, so
-        over Bluetooth an OK step starts the screen stream even with screenshot=false (a heavy app
-        such as Sub-GHz Read with a long history can run out of memory); BACK steps never do.
+        Example: open the 3rd main-menu entry from the desktop: `ok down*2 ok`. The whole program is checked
+        before anything is pressed (max 200 presses, 60 s of waits and holds). Keep sequences short and check the
+        returned screen; menus differ between firmwares. Before every OK step the screen settles, and the step is
+        refused where OK would transmit ('Send' softkey, Infrared app) unless confirm=true (ask the user first);
+        the steps before it have run. Arrow steps on a saved Sub-GHz key's Send screen are treated the same way.
         """
         try:
             actions = parse_navigation(steps)
@@ -2623,8 +3211,21 @@ def create_server(
             raise ToolError(str(exc)) from exc
 
         def run(dev: FlipperDevice) -> list[Image | str]:
-            _exec_actions(dev, actions, guard_send=not confirm)
-            note = f"Executed: {_describe_actions(actions)}"
+            with _releasing_keys(dev, set(dev.held_keys)):  # also when the call is cancelled after the last step
+                return execute(dev)
+
+        def execute(dev: FlipperDevice) -> list[Image | str]:
+            with _explaining_no_tx():
+                # The blind exit from a heavy app (Sub-GHz Read) must not start the screen stream, also
+                # when transmitting is switched off.
+                blind_exit = (
+                    confirm
+                    and dev.is_ble
+                    and manager.heavy_app(dev) is not None
+                    and [(a.kind, a.key) for a in actions] == _BLIND_EXIT_KEYS
+                )
+                _exec_actions(dev, actions, guard_send=not confirm or (policy.no_tx and not blind_exit))
+            note = f"Executed: {_describe_actions(actions)}{_held_note(dev)}"
             if not screenshot:
                 return [note + "."]
             try:
@@ -2635,24 +3236,88 @@ def create_server(
 
         return await manager.call(run, allow_heavy=allow_while_app_running)
 
-    @mcp.tool(annotations=act)
+    @tool(annotations=act)
+    async def select_item(
+        text: Annotated[
+            str | list[str],
+            Field(
+                description="Label of the menu row, or a list of labels to go through several menus, e.g. "
+                "['Universal Remotes', 'TVs']."
+            ),
+        ],
+        open: Annotated[bool, Field(description="Press OK on the (last) row. false = only select it.")] = True,
+        screenshot: Screenshot = True,
+        ascii: Ascii = None,
+        confirm: Annotated[
+            bool, Field(description="Press OK although it transmits here. Ask the user first.")
+        ] = False,
+        allow_while_app_running: AllowWhileAppRunning = False,
+    ) -> list[Image | str]:
+        """Choose a menu row by its text instead of counting button presses, then return the screen.
+
+        Scrolls until the row is selected (any case; a unique part of the label is enough) and presses OK. When
+        there is no such row it presses nothing more and lists the rows. For lists with a highlighted row: app
+        menus, files, settings. Not for the main menu of Momentum and RogueMaster (use app_start) or for
+        on-screen keyboards. OK is refused where it transmits, as in press_button.
+        """
+        path = [text] if isinstance(text, str) else list(text)
+        if not path or not all(p.strip() for p in path):
+            raise ToolError("text must be the label of a menu row")
+
+        def run(dev: FlipperDevice) -> list[Image | str]:
+            done: list[str] = []
+            with _explaining_no_tx():
+                for number, label in enumerate(path):
+                    frame = _settle(dev)
+                    loaded_by = time.monotonic() + _MENU_LOAD_S
+                    while number and selected_line(read_screen(frame).lines) is None and time.monotonic() < loaded_by:
+                        frame = dev.wait_for_frame(frame.seq, 0.25) or frame  # "Loading..."
+                        dev.check_cancelled()
+                    walker = MenuWalker(label)
+                    while (step := walker.next_step(read_screen(frame))).action == "press":
+                        assert step.key is not None
+                        _exec_actions(dev, [NavAction("short", step.key)], guard_send=policy.no_tx or not confirm, frame=frame)
+                        # First the redraw this press causes, then until it is complete: reading too
+                        # early would press again and jump over a row.
+                        if dev.wait_for_frame(frame.seq, _MENU_REDRAW_S) is not None:
+                            frame = dev.wait_for_idle(quiet=_MENU_QUIET_S, timeout=_IDLE_TIMEOUT_S)
+                    if step.action == "give_up":
+                        so_far = f"Opened {' > '.join(done)}. " if done else ""
+                        rows = f" Rows: {', '.join(repr(r) for r in walker.seen)}." if walker.seen else ""
+                        note = f"{so_far}Could not select {label!r}: {step.reason}.{rows} Nothing was opened"
+                        lines = read_screen(frame).lines
+                        row = selected_line(lines)
+                        beside = row is not None and any(t is not row and t.baseline == row.baseline for t in lines)
+                        if not done and (beside or len(walker.seen) <= 2) and not dev.app_is_locked():
+                            note += (
+                                ". The main menu of Momentum and RogueMaster shows tiles that UP and DOWN do not go "
+                                "through one by one. Apps open with app_start"
+                            )
+                        return _screen_result(dev, frame, ascii=ascii, note=note)
+                    done.append(step.label or label)
+                    if open or number < len(path) - 1:
+                        _exec_actions(dev, [NavAction("short", "ok")], guard_send=policy.no_tx or not confirm, frame=frame)
+            note = f"{'Opened' if open else 'Selected'} {' > '.join(done)}"
+            return _screen_result(dev, _settle(dev), ascii=ascii, note=note) if screenshot else [note + "."]
+
+        return await manager.call(run, allow_heavy=allow_while_app_running)
+
+    @tool(annotations=act)
     async def type_text(
         text: Annotated[
             str,
             Field(
-                description="Text to enter. Supported: a-z, A-Z, 0-9, '_' and space (the Flipper keyboard "
-                "has no other symbols)."
+                description="Letters, digits, '_' and space; on Momentum and RogueMaster also -.,;'!@#$%^&()+=[]{}~`."
             ),
         ],
         clear_existing: Annotated[
-            int,
+            int | None,
             Field(
                 ge=0,
                 le=255,
-                description="Characters to delete first when the field opened pre-filled (e.g. a suggested "
-                "file name). Over-estimating is safe.",
+                description="Default: replace the text that is in the field. 0 = append to it.",
             ),
-        ] = 0,
+        ] = None,
         max_length: Annotated[
             int,
             Field(
@@ -2660,29 +3325,23 @@ def create_server(
                 le=255,
                 description="Capacity of the field; longer text is refused because the Flipper silently "
                 "drops the extra characters. Default 21 (NFC / 125 kHz RFID card names); iButton key and "
-                "IR button names hold 22, Sub-GHz file names 63.",
+                "IR button names hold 22 (iButton on Momentum 29), Sub-GHz file names 63.",
             ),
         ] = _DEFAULT_TEXT_MAX,
         layout: Annotated[
             Literal["auto", "stock", "unleashed", "momentum"],
             Field(
-                description="Keyboard layout of the firmware. 'auto' (default) picks it from device_info "
-                "firmware_origin_fork: Momentum/RogueMaster have an extra [A+] key, Official/Unleashed the "
-                "stock layout. Override only if typing comes out shifted."
+                description="Only for a keyboard the server does not recognise (font of an asset pack): types "
+                "blindly for this layout. auto = read the keyboard from the screen."
             ),
         ] = "auto",
         screenshot: Screenshot = True,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> list[Image | str]:
-        """Type text on the Flipper's on-screen keyboard (TextInput) and press its save/enter key.
+        """Type text on the Flipper's on-screen keyboard and press its save key.
 
-        Use only while the keyboard is visible (e.g. 'Name the file' after saving a capture). The
-        cursor must be where the keyboard put it when it opened: on 'q' for an empty field, or on
-        the save key for a pre-filled field (then pass clear_existing). The firmware upper-cases
-        the first letter automatically; the planner handles case with long-press OK. Afterwards
-        check the returned screen: the keyboard should be gone. Text longer than max_length is
-        refused (the firmware would keep only the first max_length characters and save that).
-        Refused while a 'Send' softkey is on screen: there the presses would transmit.
+        Works only while that keyboard is open (e.g. 'Name the file'); it is read from the screen. Replaces the text
+        in the field, compares what the field shows and saves only when it is right.
         """
         if len(text) > max_length:
             raise ToolError(
@@ -2691,22 +3350,23 @@ def create_server(
             )
 
         def run(dev: FlipperDevice) -> list[Image | str]:
-            _check_keyboard_screen(dev)
-            used = dev.type_text(
-                text,
-                clear_existing=clear_existing,
-                max_length=max_length,
-                layout=None if layout == "auto" else LAYOUTS[layout],
-            )
-            note = f"Typed {text!r}" + (f" after deleting {clear_existing} characters" if clear_existing else "")
-            note += f" ({used.name} keyboard)"
-            if not screenshot:
-                return [note + "."]
-            return _screen_result(dev, _settle(dev), note=note)
+            frame = _check_keyboard_screen(dev)
+            if layout != "auto" and find_keyboard(frame) is None:
+                _check_blind_typing(dev, policy.no_tx)
+                if clear_existing is None:
+                    raise ToolError(
+                        "Typing blindly needs clear_existing, because it decides where the cursor starts: the number of "
+                        "characters in a pre-filled field (more is fine), 0 for an empty one."
+                    )
+                dev.type_text(text, clear_existing=clear_existing, max_length=max_length, layout=LAYOUTS[layout])
+                note = f"Typed {text!r} blindly for the {layout} keyboard; check the screen"
+                return _screen_result(dev, _settle(dev), note=note) if screenshot else [note + "."]
+            saved, note = _type_and_save(dev, frame, text, clear_existing, max_length)
+            return _screen_result(dev, saved, note=note) if screenshot else [note + "."]
 
         return await manager.call(run, allow_heavy=allow_while_app_running)
 
-    @mcp.tool(annotations=act)
+    @tool(annotations=act)
     async def type_hex(
         hex: Annotated[
             str,
@@ -2718,16 +3378,14 @@ def create_server(
             ),
         ],
         save: Annotated[bool, Field(description="Select the save/enter key afterwards.")] = True,
+        blind: Annotated[bool, Field(description="Type although no hex keypad is recognised.")] = False,
         screenshot: Screenshot = True,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> list[Image | str]:
-        """Type bytes on the Flipper's hex keypad (ByteInput: keys 0-7/8-F, backspace, save) and save.
+        """Type bytes on the Flipper's hex keypad (0-7, 8-F, backspace, save) and save.
 
-        Use while that keypad is visible and freshly opened (cursor on key 0), e.g. 'Enter the
-        password in hex' (RFID Write and set password, Clear T5577 Password), Add Manually key
-        data in RFID/NFC/Sub-GHz. For text fields (letters, file names) use type_text instead.
-        Check the returned screen afterwards. Refused while a 'Send' softkey is on screen: there
-        the presses would transmit.
+        Only while that keypad is open and untouched, e.g. for a tag password or key data added by hand. For
+        names use type_text.
         """
         try:
             data = parse_hex_bytes(hex)
@@ -2735,7 +3393,26 @@ def create_server(
             raise ToolError(str(exc)) from exc
 
         def run(dev: FlipperDevice) -> list[Image | str]:
-            _check_keyboard_screen(dev)
+            frame = _check_keyboard_screen(dev)
+            key = find_hex_keypad(frame)
+            if key is None and blind:
+                _check_blind_typing(dev, policy.no_tx)
+            if key != "0" and not blind:
+                dev.last_shown_frame = frame
+                raise ToolError(
+                    "No hex keypad is visible, so nothing was typed. Open it first (screen_capture shows where you are); "
+                    "for text use type_text. If it is there but in another font (asset pack), pass blind=true."
+                    if key is None
+                    else "The hex keypad was already used: its cursor is not on key 0, so nothing was typed. Leave it "
+                    "with BACK and open it again."
+                )
+            size = count_hex_bytes(frame) if key == "0" else None
+            if size is not None and len(data) > size:
+                dev.last_shown_frame = frame
+                raise ToolError(
+                    f"The field holds {size} bytes, but {len(data)} were given, so nothing was typed. The Flipper would "
+                    "write each further byte over the last one."
+                )
             dev.type_hex(data, save=save)
             note = f"Typed {data.hex(' ').upper()} on the hex keypad" + (" and saved" if save else "")
             if not screenshot:
@@ -2744,10 +3421,10 @@ def create_server(
 
         return await manager.call(run, allow_heavy=allow_while_app_running)
 
-    @mcp.tool(annotations=ro)
+    @tool(annotations=ro)
     async def wait_for_screen_change(
         timeout_s: Annotated[float, Field(gt=0, le=60, description="Maximum seconds to wait.")] = 5.0,
-        ascii: Ascii = True,
+        ascii: Ascii = None,
         region: Annotated[
             list[int] | None,
             Field(
@@ -2758,16 +3435,22 @@ def create_server(
                 "readout that redraws all the time.",
             ),
         ] = None,
+        until_text: Annotated[
+            str | None, Field(description="Wait until this text is on the screen instead of any change.")
+        ] = None,
+        gone: Annotated[bool, Field(description="With until_text: wait until it has disappeared.")] = False,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> list[Image | str]:
-        """Wait until the screen content changes (e.g. a scan finishes, an app loads) and return it.
+        """Wait until the screen changes (a scan finishes, an app loads) and return it.
 
-        The baseline is the screen the last tool returned, so a change that happened between
-        calls (e.g. a scan that finished meanwhile) is reported at once. Returns the screen either
-        way; after timeout_s without a change the note says "No change". Does not press anything.
-        In apps that redraw constantly (Sub-GHz Read with hopping, Frequency Analyzer) pass region
-        to watch only the part that matters (e.g. a signal counter or the list area).
+        Compares with the screen the last tool returned, so a change between calls is reported at once. With
+        until_text it waits for words, e.g. until 'Reading' is gone. The note says when the time ran out. Presses
+        nothing.
         """
+        if gone and not until_text:
+            raise ToolError("gone=true needs until_text")
+        if until_text and region is not None:
+            raise ToolError("give either region or until_text, not both")
         box: tuple[int, int, int, int] | None = None
         if region is not None:
             x0, y0, x1, y1 = region
@@ -2782,7 +3465,24 @@ def create_server(
         def diff(a: ScreenFrame, b: ScreenFrame) -> int:
             return frame_diff(a, b) if box is None else frame_diff_region(a, b, box)
 
+        def wait_text(dev: FlipperDevice, wanted: str) -> list[Image | str]:
+            deadline = time.monotonic() + timeout_s
+            frame = dev.screenshot()
+            state = "is no longer" if gone else "is"
+            while True:
+                if bool(find_text(read_screen(frame).lines, wanted)) is not gone:
+                    return _screen_result(dev, frame, ascii=ascii, note=f"{wanted!r} {state} on the screen")
+                dev.check_cancelled()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    note = f"{wanted!r} {'is still' if gone else 'did not appear'} on the screen after {timeout_s:g} s"
+                    return _screen_result(dev, frame, ascii=ascii, note=note)
+                frame = dev.wait_for_frame(frame.seq, min(remaining, 0.25)) or frame
+
         def run(dev: FlipperDevice) -> list[Image | str]:
+            if until_text:
+                return wait_text(dev, until_text)
+
             def settle(frame: ScreenFrame) -> ScreenFrame:
                 return _settle(dev) if box is None else _settle_region(dev, frame, box)
 
@@ -2823,9 +3523,79 @@ def create_server(
 
         return await manager.call(run, idempotent=True, allow_heavy=allow_while_app_running)
 
+    @tool(annotations=act)
+    async def screen_record(
+        local_path: Annotated[str, Field(description="GIF file to write on this computer ('~' is expanded).")],
+        duration_s: Annotated[float, Field(gt=0, le=30, description="How long to record, in seconds.")] = 5.0,
+        steps: Annotated[
+            str | None, Field(description="Buttons to press while recording, as in navigate.")
+        ] = None,
+        scale: Annotated[int, Field(ge=1, le=8, description="Upscale factor (3 = 384x192 px).")] = 3,
+        overwrite: Annotated[bool, Field(description="Replace the local file if it exists.")] = False,
+        confirm: Annotated[bool, Field(description="Run steps although they transmit. Ask the user first.")] = False,
+        allow_while_app_running: AllowWhileAppRunning = False,
+    ) -> list[Image | str]:
+        """Record the screen as an animated GIF, e.g. to show an app or a bug; returns the last screen."""
+        dst = Path(local_path).expanduser()
+        if dst.suffix.lower() != ".gif":
+            raise ToolError("local_path must end in .gif")
+        if dst.exists() and not overwrite:
+            raise ToolError(f"{dst} already exists; pass overwrite=true to replace it")
+        if not dst.parent.is_dir():
+            raise ToolError(f"local directory {dst.parent} does not exist")
+        try:
+            actions = parse_navigation(steps) if steps else []
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+
+        def run(dev: FlipperDevice) -> list[ScreenFrame]:
+            frames = [dev.screenshot()]
+            stop = threading.Event()
+
+            def watch() -> None:
+                seq = frames[0].seq
+                while not stop.is_set():
+                    try:
+                        frame = dev.wait_for_frame(seq, 0.25)
+                    except FlipperError:  # the link died; the main thread reports it
+                        return
+                    if frame is not None:
+                        seq = frame.seq
+                        frames.append(frame)
+
+            with dev.screen_stream():  # over Bluetooth frames only flow while the stream runs
+                watcher = threading.Thread(target=watch, name="flipper-screen-record", daemon=True)
+                started = time.monotonic()
+                watcher.start()
+                try:
+                    with _releasing_keys(dev, set(dev.held_keys)):
+                        if actions:
+                            with _explaining_no_tx():
+                                _exec_actions(dev, actions, guard_send=policy.no_tx or not confirm)
+                        dev.sleep(started + duration_s - time.monotonic())
+                        last = _settle(dev)  # what the steps led to, not a frame from before
+                    dev.release_keys(sorted(dev.held_keys))  # nothing stays down after a recording
+                finally:
+                    stop.set()
+                    watcher.join(2)
+            if last.seq > frames[-1].seq:
+                frames.append(last)
+            return frames
+
+        frames = await manager.call(run, allow_heavy=allow_while_app_running)
+        try:
+            size = await anyio.to_thread.run_sync(lambda: write_gif(frames, dst, scale=scale))
+        except OSError as exc:
+            raise ToolError(_explain(exc)) from exc
+        note = f"Recorded {len(frames)} frames to {dst.resolve()} ({size} bytes)"
+        if actions:
+            note += f" while pressing: {_describe_actions(actions)}"
+        device = manager.device
+        return _screen_result(device, frames[-1], note=note) if device is not None else [note + "."]
+
     # ------------------------------------------------------------------ CLI
 
-    @mcp.tool(annotations=destructive)
+    @tool(annotations=destructive)
     async def cli_run(
         command: Annotated[
             str, Field(description="One CLI command line, e.g. 'help', 'info power', 'loader list', 'free'.")
@@ -2862,32 +3632,23 @@ def create_server(
             ),
         ] = False,
     ) -> str:
-        """Run a command on the Flipper's text CLI and return its output (ANSI colours stripped).
+        """Run a command on the Flipper's text CLI and return its output. USB only.
 
-        Use for anything without a dedicated tool: `help` lists commands, `info device`,
-        `info power`, `free`, `uptime`, `loader list`, `storage tree /ext`, `top 0`... .
-        Safety rules (enforced):
-        - forbidden: start_rpc_session, exit, nfc (interactive sub-shell), storage write (use
-          storage_write) and any character outside printable ASCII (control characters such as
-          TAB/CR/LF, non-ASCII letters);
-        - dangerous, needs confirm=true after asking the user: factory_reset, storage
-          format/remove/rename/extract, update install/restore/backup, power off/reboot/5v, gpio
-          set, date with arguments, any radio transmission (subghz tx, ir tx, rfid/ikey write or
-          emulate, ...), js / loader open of JS Runner, loader close (crashes scene-based apps; use
-          app_exit), sysctl, crypto store_key ...;
-        - long-running/streaming (log, subghz rx, ir rx, rfid read, top, ...) need interrupt_after_s.
-        `answer` is a single character (y/n prompts read exactly one byte).
-        The CLI closes a running RPC-mode app, so the command is refused while one runs unless
-        close_rpc_app=true. power off/reboot drop the USB connection; that is reported as success.
-        Prefer the storage_*/app_*/gpio_* tools when they cover the task. USB only (Bluetooth
-        carries no CLI).
+        For anything without a dedicated tool: `help`, `free`, `uptime`, `loader list`, `subghz rx`, `ir rx`, `log`.
+        Commands that erase, overwrite, reboot, transmit or drive pins need confirm=true (ask the user first);
+        streaming ones (log, subghz rx, ir rx, rfid read, top) need interrupt_after_s. Always refused:
+        start_rpc_session, exit, nfc (use nfc_cli), storage write (use storage_write), non-ASCII text. Refused
+        while an RPC-mode app runs, because the CLI closes it, unless close_rpc_app=true.
         """
         manager.require_usb("cli_run")
         risk, reason = classify_cli_command(command)
         if risk is Risk.FORBIDDEN:
             raise ToolError(f"Command refused: {reason}.")
         if risk is Risk.DANGEROUS:
-            _require_confirm(confirm, f"dangerous command ({reason})")
+            if cli_command_transmits(command):
+                _require_transmit(confirm, f"dangerous command ({reason})")
+            else:
+                _require_confirm(confirm, f"dangerous command ({reason})")
         if risk is Risk.CAUTION and interrupt_after_s is None:
             raise ToolError(
                 f"This command runs until interrupted ({reason}). Pass interrupt_after_s (e.g. 5) to "
@@ -2919,14 +3680,12 @@ def create_server(
         output = await manager.call(run)
         if not output:
             return "(no output)"
-        if len(output) > _MAX_CLI_OUTPUT:
-            omitted = len(output) - _MAX_CLI_OUTPUT
-            output = output[:_MAX_CLI_OUTPUT] + f"\n... [{omitted} characters truncated]"
+        output = clip_text(output)
         if _SUBGHZ_PLAIN_TX_RE.match(command):
             output += "\n\n" + _SUBGHZ_PLAIN_TX_NOTE
         return output
 
-    @mcp.tool(annotations=destructive)
+    @tool(annotations=destructive)
     async def nfc_cli(
         commands: Annotated[
             list[str],
@@ -2955,29 +3714,19 @@ def create_server(
             Field(description="Required if any command writes a card, transmits or emulates. Ask the user first."),
         ] = False,
     ) -> list[dict[str, Any]]:
-        """Run commands in the Flipper's NFC CLI subshell (Momentum / official firmware `nfc`).
+        """Run commands in the Flipper's NFC CLI subshell. USB only; the NFC app must be closed.
 
-        Commands (keys: -x short, --name long; -h prints help):
-        - scanner [-t]: detect the tag type (read only).
-        - mfu info | mfu rdbl -b <page> | mfu wrbl -b <page> -d <8 hex>: Ultralight/NTAG read
-          everything / read one page / write one page (no password auth; protected pages NAK).
-        - dump [-p <proto>] [-f <path>] [-t <ms>]: read the card into a .nfc file.
-        - raw -p <14a|14b|15|felica> -d <hex> [-s activate] [-c add CRC] [-k keep field and session
-          for the next raw] [-t <fc>]: send one frame, e.g. 'raw -p 14a -sc -d 3004' reads pages 4-7.
-          Give writes and PWD_AUTH -t 120000 (the default ~86 us wait reports Timeout although
-          the tag acted); verify with a read. A raw right after an mfu command in the same
-          session may report "No card": run it again.
-        - apdu [-p <4a|4b|15>] -d <hex>...: ISO14443-4/15693 APDUs.
-        - field: reader field on. emulate -f <file.nfc>: emulate a card.
-        Safety (enforced): mfu wrbl, raw writes/auth (anything but read opcodes 30/3A/60/39/3C
-        without -k), apdu, field, emulate and dump -f need confirm=true. Pages 2-3, the dynamic
-        lock page and CFGLCK are one-way (NTAG21x: 2, 3, last-4, last-2 bit 6); AUTH0/PROT/PWD can
-        lock you out. Page numbers above 255 and payloads over 250 bytes are refused (the firmware
-        wraps pages and crashes on full buffers). One call = one session: raw -k state ends with it.
-        The NFC app must be closed; refused while an RPC-mode app runs. Returns each command's
-        output and whether it was stopped with Ctrl+C; a command that times out gets an 'error'
-        and ends the batch (results of earlier commands, writes included, are still returned).
-        USB only (Bluetooth carries no CLI).
+        - scanner [-t]: detect the tag type.
+        - mfu info | mfu rdbl -b <page> | mfu wrbl -b <page> -d <8 hex>: Ultralight / NTAG read all, read or
+          write one page.
+        - dump [-p <proto>] [-f <path>] [-t <ms>]: read the card, -f into a .nfc file.
+        - raw -p <14a|14b|15|felica> -d <hex> [-s activate] [-c add CRC] [-k keep the field for the next raw]
+          [-t <fc>]: send one frame, e.g. 'raw -p 14a -sc -d 3004' reads pages 4-7. Writes and PWD_AUTH need
+          -t 120000.
+        - apdu [-p <4a|4b|15>] -d <hex>...; field: reader field on; emulate -f <file.nfc>.
+        Writes, auth, apdu, field, emulate and dump -f need confirm=true. Some pages can be written only once:
+        read flipper_guide('nfc_rfid') before you write. One call is one session. A command that times out gets an
+        'error' and ends the batch; earlier results are kept.
         """
         manager.require_usb("nfc_cli")
         plan: list[tuple[str, float, bool]] = []
@@ -2998,26 +3747,27 @@ def create_server(
             else:
                 plan.append((command, timeout_s, False))
         if dangerous:
-            _require_confirm(confirm, "NFC CLI " + "; ".join(dangerous))
+            ask = _require_transmit if any(map(nfc_command_transmits, commands)) else _require_confirm
+            ask(confirm, "NFC CLI " + "; ".join(dangerous))
         return await manager.call(lambda dev: dev.nfc_cli(plan))
 
     # ------------------------------------------------------------------ system
 
-    @mcp.tool(annotations=ro)
+    @tool(annotations=ro)
     async def device_info() -> dict[str, str]:
         """Full device information: hardware model/revision/region, name, firmware version, branch,
         commit and build date, radio stack, protobuf version, ...
         """
         return await manager.call(lambda dev: dev.device_info(), idempotent=True)
 
-    @mcp.tool(annotations=ro)
+    @tool(annotations=ro)
     async def power_info() -> dict[str, str]:
         """Battery and charging information: charge.level (%), charge.state, battery.voltage (mV),
         battery.current (mA, negative = discharging), battery.temp (°C), battery.health (%) ...
         """
         return await manager.call(lambda dev: dev.power_info(), idempotent=True)
 
-    @mcp.tool(annotations=ro)
+    @tool(annotations=ro)
     async def get_datetime() -> dict[str, Any]:
         """Read the Flipper's real-time clock (local time, no time zone)."""
 
@@ -3027,7 +3777,7 @@ def create_server(
 
         return await manager.call(run, idempotent=True)
 
-    @mcp.tool(annotations=destructive)
+    @tool(annotations=destructive)
     async def set_datetime(
         iso: Annotated[
             str | None,
@@ -3046,11 +3796,13 @@ def create_server(
                 value = _dt.datetime.fromisoformat(iso.strip())
             except ValueError as exc:
                 raise ToolError(f"Invalid ISO 8601 date-time {iso!r}: {exc}") from exc
+            if value.tzinfo is not None:  # the Flipper's clock has no time zone: it shows local time
+                value = value.astimezone().replace(tzinfo=None)
         _require_confirm(confirm, f"set the Flipper clock to {value.isoformat()}")
         await manager.call(lambda dev: dev.set_datetime(value))
         return f"Clock set to {value.isoformat()}."
 
-    @mcp.tool(annotations=destructive)
+    @tool(annotations=destructive)
     async def reboot(
         mode: Annotated[
             Literal["os", "dfu", "update"],
@@ -3068,9 +3820,17 @@ def create_server(
         _require_confirm(confirm, f"reboot the Flipper ({mode})")
         await manager.call(lambda dev: dev.reboot(mode), retry=False)
         await manager.close()
-        return f"Reboot ({mode}) requested. Wait a few seconds before the next tool call."
+        if mode == "dfu":
+            return (
+                "Reboot (dfu) requested. In DFU mode this server cannot reach the Flipper: leave it with qFlipper or "
+                "by holding LEFT + BACK."
+            )
+        manager.mark_lost()  # the next call waits for the port and reports the reboot
+        return f"Reboot ({mode}) requested. The next tool call waits for the Flipper to come back." + (
+            " An update takes minutes: use wait_for_device(timeout_s=300)." if mode == "update" else ""
+        )
 
-    @mcp.tool(annotations=act)
+    @tool(annotations=act)
     async def play_alert() -> str:
         """Play the audiovisual alert (beep, vibration, LED flash) to help find the Flipper."""
         await manager.call(lambda dev: dev.audiovisual_alert())
@@ -3078,7 +3838,7 @@ def create_server(
 
     # ------------------------------------------------------------------ storage
 
-    @mcp.tool(annotations=ro)
+    @tool(annotations=ro)
     async def storage_list(
         path: FlipperPath = "/ext",
         offset: Annotated[int, Field(ge=0, description="Skip this many entries (for paging).")] = 0,
@@ -3098,34 +3858,73 @@ def create_server(
             bool,
             Field(description="Return `entries` as plain names (directories end with '/') instead of objects."),
         ] = False,
+        recursive: Annotated[
+            bool, Field(description="Search the sub-folders too: files only, `name` is the path below `path`.")
+        ] = False,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> dict[str, Any]:
         """List a directory: `entries` with name, type (file/dir) and size in bytes.
 
-        Roots: '/' lists int, ext, any. Common SD folders: /ext/subghz, /ext/infrared, /ext/nfc,
-        /ext/lfrfid, /ext/ibutton, /ext/badusb, /ext/apps (.fap apps), /ext/apps_data.
-        Large folders are paged: `total` is the number of entries, `truncated` says more follow
-        (call again with offset=offset+limit).
-        Filters and order apply before paging, so `total` counts the matching entries (then
-        `dir_total` is the size of the whole directory). The newest N files of a folder with
-        timestamped names (Sub-GHz Autosave '2026-11-22_16,40,57_BinRAW.sub'): sort='name',
-        reverse=true, limit=N. Only the new ones since a known file: newer_than='<its name>'.
+        '/' lists the roots. Filters and order apply before paging: `total` counts the matches, `truncated` says
+        that more follow (offset=next_offset). The newest N files with a time in their name: sort='name',
+        reverse=true, limit=N. Find files anywhere: recursive=true with glob, e.g. '*garage*'.
         """
-        entries = await manager.call(lambda dev: dev.storage_list(path), idempotent=True, allow_heavy=allow_while_app_running)
+        capped = False
+
+        def run(dev: FlipperDevice) -> list[dict[str, Any]]:
+            nonlocal capped
+            if not recursive:
+                return dev.storage_list(path)
+            found: list[dict[str, Any]] = []
+            seen = 0
+            # Level by level: the limit then cuts off what lies deepest, not whole top folders.
+            pending = deque([("", path.rstrip("/") or "/")])
+            while pending:
+                dev.check_cancelled()
+                prefix, folder = pending.popleft()
+                for entry in dev.storage_list(folder):
+                    seen += 1
+                    rel = prefix + str(entry.get("name", ""))
+                    if entry.get("type") != "dir":
+                        found.append({**entry, "name": rel, "match": entry.get("name", "")})
+                    elif not (folder == "/" and entry.get("name") == "any"):  # /any repeats /ext or /int
+                        pending.append((rel + "/", f"{folder.rstrip('/')}/{entry['name']}"))
+                if seen >= _WALK_MAX_ENTRIES:
+                    capped = bool(pending)
+                    break
+            return found
+
+        entries = await manager.call(run, idempotent=True, allow_heavy=allow_while_app_running)
         selected = _select_entries(entries, glob=glob, newer_than=newer_than, sort=sort, reverse=reverse)
+        for entry in selected:
+            entry.pop("match", None)
         page = selected[offset : offset + limit]
+        shown: list[Any] = [_entry_name(e) for e in page] if names_only else page
+        size = 0
+        for i, one in enumerate(shown):
+            size += sent_size(one)
+            if size > MAX_OUTPUT_CHARS - 1000:  # a longer reply would not reach the model in full
+                shown = shown[:i]
+                break
         result: dict[str, Any] = {
             "path": path,
             "total": len(selected),
             "offset": offset,
-            "truncated": offset + len(page) < len(selected),
-            "entries": [_entry_name(e) for e in page] if names_only else page,
+            "truncated": capped or offset + len(shown) < len(selected),
+            "entries": shown,
         }
+        if offset + len(shown) < len(selected):
+            result["next_offset"] = offset + len(shown)
+        if capped:
+            result["note"] = (
+                f"incomplete: stopped after {_WALK_MAX_ENTRIES} entries, deeper folders were not searched. "
+                "Search a sub-folder to see the rest"
+            )
         if glob is not None or newer_than is not None:
             result["dir_total"] = len(entries)
         return result
 
-    @mcp.tool(annotations=ro)
+    @tool(annotations=ro)
     async def storage_info(
         path: FlipperPath = "/ext",
         allow_while_app_running: AllowWhileAppRunning = False,
@@ -3133,7 +3932,7 @@ def create_server(
         """Total and free space in bytes of /ext (SD card) or /int (internal flash)."""
         return await manager.call(lambda dev: dev.storage_info(path), idempotent=True, allow_heavy=allow_while_app_running)
 
-    @mcp.tool(annotations=ro)
+    @tool(annotations=ro)
     async def storage_stat(
         path: FlipperPath,
         allow_while_app_running: AllowWhileAppRunning = False,
@@ -3144,7 +3943,7 @@ def create_server(
             return {"path": path, "exists": False}
         return {"path": path, "exists": True, **st}
 
-    @mcp.tool(annotations=ro)
+    @tool(annotations=ro)
     async def storage_read(
         path: FlipperPath,
         encoding: Annotated[
@@ -3156,34 +3955,60 @@ def create_server(
             Field(
                 ge=0,
                 le=_MAX_READ_BYTES,
-                description=f"Return at most this many bytes (max {_MAX_READ_BYTES}; base64 output is 4/3 larger).",
+                description=f"Return at most this many bytes (max {_MAX_READ_BYTES}, base64 {_MAX_READ_BASE64_BYTES}).",
             ),
         ] = 16384,
+        offset: Annotated[
+            int, Field(description="Start at this byte; negative = this many bytes before the end (e.g. -2000).")
+        ] = 0,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> dict[str, Any]:
-        """Read a file from the Flipper. Most Flipper files (.sub, .ir, .nfc, .rfid, .txt, BadUSB
-        scripts) are text. Results are capped to keep the reply small; use storage_download to
-        copy large or binary files to this computer. A cut never splits a UTF-8 character.
+        """Read a file from the Flipper. Most of its files (.sub, .ir, .nfc, .rfid, .txt) are text.
+
+        A long file comes in parts: `truncated` says that more follows, read on with offset=`next_offset`. For
+        large or binary files use storage_download.
         """
 
         def run(dev: FlipperDevice) -> dict[str, Any]:
-            data = dev.storage_read(path, max_bytes=max_bytes + 1)
+            start = offset
+            if start < 0:
+                st = dev.storage_stat(path)
+                if st is None or st.get("type") == "dir":
+                    raise ToolError(f"{path} {'does not exist' if st is None else 'is a directory'}; see storage_list")
+                start = max(0, int(st.get("size") or 0) + start)
+            data = dev.storage_read(path, max_bytes=max_bytes + 1, offset=start)
             truncated = len(data) > max_bytes
             data = data[:max_bytes]
-            if truncated and encoding != "base64":
-                data = _trim_partial_utf8(data)
+            if encoding != "base64":
+                if start:  # the start can be in the middle of a character too
+                    skip = next((i for i, b in enumerate(data[:4]) if b & 0xC0 != 0x80), 0)
+                    data, start = data[skip:], start + skip
+                if truncated:
+                    data = _trim_partial_utf8(data)
             used, content = _text_or_base64(data, encoding)
-            return {
+            while used == "text" and len(json.dumps(content, ensure_ascii=False)) > MAX_OUTPUT_CHARS:
+                # Quotes and line ends count double in the JSON result.
+                data, truncated = _trim_partial_utf8(data[: len(data) * 4 // 5]), True
+                used, content = _text_or_base64(data, "text")
+            if used == "base64" and len(data) > _MAX_READ_BASE64_BYTES:
+                data, truncated = data[:_MAX_READ_BASE64_BYTES], True
+                content = base64.b64encode(data).decode("ascii")
+            result: dict[str, Any] = {
                 "path": path,
                 "bytes": len(data),
                 "truncated": truncated,
                 "encoding": used,
                 "content": content,
             }
+            if start:
+                result["offset"] = start
+            if truncated:
+                result["next_offset"] = start + len(data)
+            return result
 
         return await manager.call(run, idempotent=True, allow_heavy=allow_while_app_running)
 
-    @mcp.tool(annotations=destructive)
+    @tool(annotations=destructive)
     async def storage_write(
         path: FlipperPath,
         content: Annotated[str, Field(description="File content (text, or base64 with encoding='base64').")],
@@ -3191,34 +4016,58 @@ def create_server(
             Literal["text", "base64"], Field(description="How `content` is encoded; text is written as UTF-8.")
         ] = "text",
         overwrite: Annotated[bool, Field(description="Replace the file if it already exists.")] = False,
+        confirm: ReplaceConfirm = False,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> dict[str, Any]:
-        """Create a file on the Flipper (the parent directory must exist; see storage_mkdir).
+        """Create a file on the Flipper from text or base64; missing folders are created.
 
-        Refuses to replace an existing file unless overwrite=true. Flipper text files use '\\n'
-        line endings.
+        An existing file is replaced only with overwrite=true: ask the user first unless you made the file.
         """
+        _confirm_sensitive(path, overwrite, confirm)
         data = _decode_content(content, encoding)
         if len(data) > _MAX_TRANSFER_BYTES:
             raise ToolError(f"content is too large ({len(data)} bytes; max {_MAX_TRANSFER_BYTES})")
 
         def run(dev: FlipperDevice) -> dict[str, Any]:
-            replaced = _ensure_writable(dev, path, overwrite)
-            dev.storage_write(path, data)
-            return {"path": path, "bytes_written": len(data), "replaced": replaced}
+            return {"path": path, **_put_remote(dev, path, data, overwrite)}
 
         return await manager.call(run, allow_heavy=allow_while_app_running)
 
-    @mcp.tool(annotations=destructive)
+    @tool(annotations=destructive)
     async def storage_upload(
-        local_path: Annotated[str, Field(description="File on this computer ('~' is expanded).")],
-        remote_path: FlipperPath,
-        overwrite: Annotated[bool, Field(description="Replace the Flipper file if it exists.")] = False,
+        local_path: Annotated[str, Field(description="File or folder on this computer ('~' is expanded).")],
+        remote_path: Annotated[
+            str, Field(description="Destination on the Flipper. A file sent to an existing folder keeps its name.")
+        ],
+        ctx: Context,
+        overwrite: Annotated[bool, Field(description="Replace Flipper files that differ.")] = False,
+        glob: Annotated[str | None, Field(description="Folder: only names matching this pattern, e.g. '*.ir'.")] = None,
+        max_files: Annotated[
+            int, Field(ge=1, le=_DIR_MAX_FILES, description="Folder: copy at most this many files per call.")
+        ] = _DIR_DEFAULT_MAX_FILES,
+        confirm: ReplaceConfirm = False,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> dict[str, Any]:
-        """Copy a file from this computer to the Flipper (e.g. a .sub/.ir file or a .fap app)."""
+        """Copy a file (.sub, .ir, a .fap app) or a whole folder from this computer to the Flipper.
+
+        Missing folders are created. A folder is copied with its sub-folders; files that are already there with
+        the same content are skipped, so repeat the call after a timeout or when `remaining` is not 0. Existing
+        files that differ are reported as conflicts unless overwrite=true (ask the user first).
+        """
         src = Path(local_path).expanduser()
+        progress = _ProgressReporter(ctx)
+        if not src.is_dir():
+            _confirm_sensitive(remote_path, overwrite, confirm)
         try:
+            if src.is_dir():
+                items, problems = await anyio.to_thread.run_sync(lambda: walk_local(src, glob=glob))
+                return await manager.call(
+                    lambda dev: _upload_dir(
+                        dev, src, items, problems, remote_path.rstrip("/"),
+                        overwrite=overwrite, confirm=confirm, max_files=max_files, progress=progress,
+                    ),
+                    allow_heavy=allow_while_app_running,
+                )
             size = src.stat().st_size
             if not src.is_file():
                 raise ToolError(f"{src} is not a regular file")
@@ -3229,18 +4078,27 @@ def create_server(
             raise ToolError(_explain(exc)) from exc
 
         def run(dev: FlipperDevice) -> dict[str, Any]:
-            replaced = _ensure_writable(dev, remote_path, overwrite)
-            dev.storage_write(remote_path, data)
-            return {
-                "local_path": str(src),
-                "remote_path": remote_path,
-                "bytes_written": len(data),
-                "replaced": replaced,
-            }
+            target = remote_path
+            st = dev.storage_stat(target)
+            if st is not None and st.get("type") == "dir":
+                if problem := remote_name_problem(src.name):
+                    raise ToolError(f"{src.name}: {problem}; give the full remote_path with another name")
+                target = f"{target.rstrip('/')}/{src.name}"
+                _confirm_sensitive(target, overwrite, confirm)
+            cb = progress.bytes_callback(target)
+            result = {"local_path": str(src), "remote_path": target, **_put_remote(dev, target, data, overwrite, cb)}
+            if target.lower().endswith(".fap"):
+                try:
+                    problem = check_fap_api(parse_fap_manifest(data), int(dev.device_info().get("firmware_api_major", "")))
+                except (FapFormatError, ValueError):
+                    problem = None  # not a .fap this can read: the loader will tell
+                if problem:
+                    result["warning"] = f"It will not start: {problem}"
+            return result
 
         return await manager.call(run, allow_heavy=allow_while_app_running)
 
-    @mcp.tool(annotations=act)
+    @tool(annotations=act)
     async def storage_download(
         remote_path: FlipperPath,
         local_path: Annotated[str, Field(description="Destination file on this computer ('~' is expanded).")],
@@ -3248,12 +4106,9 @@ def create_server(
         overwrite: Annotated[bool, Field(description="Replace the local file if it exists.")] = False,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> dict[str, Any]:
-        """Copy a file from the Flipper to this computer. The local parent directory must exist.
+        """Copy a file from the Flipper to this computer. The local folder must exist.
 
-        Reports progress (bytes) to clients that ask for it. Over Bluetooth a 1.3 MB Read RAW
-        file takes about 2 minutes, longer than many clients wait for one tool call: copy big
-        files over USB, or run the call in the background. For many files use
-        storage_download_dir.
+        Over Bluetooth about 10 KB/s: a 1.3 MB file takes 2 minutes. For many files use storage_download_dir.
         """
         dst = Path(local_path).expanduser()
         if dst.is_dir():
@@ -3276,7 +4131,7 @@ def create_server(
             raise ToolError(_explain(exc)) from exc
         return {"remote_path": remote_path, "local_path": str(dst.resolve()), "bytes": len(data)}
 
-    @mcp.tool(annotations=act)
+    @tool(annotations=act)
     async def storage_download_dir(
         remote_dir: FlipperPath,
         local_dir: Annotated[
@@ -3288,7 +4143,7 @@ def create_server(
         recursive: Annotated[bool, Field(description="Also copy sub-directories (mirrored under local_dir).")] = False,
         overwrite: Annotated[
             bool,
-            Field(description="Replace local files whose size differs (otherwise they are reported as conflicts)."),
+            Field(description="Replace local files that differ."),
         ] = False,
         max_files: Annotated[
             int,
@@ -3300,15 +4155,11 @@ def create_server(
         ] = _DIR_DEFAULT_MAX_FILES,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> dict[str, Any]:
-        """Copy the files of a Flipper directory to this computer in one call (e.g. Sub-GHz autosaves).
+        """Copy a Flipper folder to this computer in one call (backup, Sub-GHz autosaves).
 
-        Files are read one after the other. A local file of the same size counts as already
-        copied and is skipped, so calling again resumes a transfer that was capped by max_files,
-        timed out or lost the link. `glob` / `newer_than` filter the file names (glob='*.sub',
-        newer_than='2026-11-22_16,40'). Returns counts and `files`: the copied, conflicting and
-        failed files with their status. Reports progress (bytes) to clients that ask for it.
-        Over Bluetooth expect about 1-2 s per small file plus roughly 10 KB/s; lower max_files
-        to stay inside the client's tool timeout.
+        Files that are already there are skipped (up to 256 KB compared by content, bigger ones by size), so
+        call it again after a timeout, a lost link or when `remaining` is not 0. Local files that differ are
+        reported as conflicts unless overwrite=true. Over Bluetooth count on 1-2 s per small file plus 10 KB/s.
         """
         base = Path(local_dir).expanduser()
         if base.exists() and not base.is_dir():
@@ -3321,12 +4172,15 @@ def create_server(
                 raise ToolError(f"{remote_dir} does not exist; check it with storage_list")
             if st.get("type") != "dir":
                 raise ToolError(f"{remote_dir} is a file; use storage_download")
-            items = _walk_remote(dev, remote_dir, glob=glob, newer_than=newer_than, recursive=recursive)
+            rejected: list[tuple[str, str]] = []
+            items = _walk_remote(
+                dev, remote_dir, glob=glob, newer_than=newer_than, recursive=recursive, rejected=rejected
+            )
             try:
                 base.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
                 raise ToolError(_explain(exc)) from exc
-            files: list[dict[str, Any]] = []
+            files: list[dict[str, Any]] = [{"path": rel, "status": "error", "error": why} for rel, why in rejected]
             todo: list[tuple[_DirItem, Path]] = []
             skipped = 0
             for item in items:
@@ -3336,7 +4190,9 @@ def create_server(
                     files.append({"path": item.rel, "size": item.size, "status": "error", "error": error})
                 elif not dst.exists():
                     todo.append((item, dst))
-                elif dst.stat().st_size == item.size:
+                elif dst.stat().st_size == item.size and (
+                    item.size > _COMPARE_MAX_BYTES or _same_content(dev, item.remote, dst.read_bytes())
+                ):
                     skipped += 1
                 elif overwrite:
                     todo.append((item, dst))
@@ -3365,33 +4221,38 @@ def create_server(
                 done_bytes += item.size
                 files.append({"path": item.rel, "size": len(data), "status": "downloaded"})
                 progress.report(done_bytes, total, label, force=True)
-            files.sort(key=lambda f: str(f["path"]))
-            copied = [f for f in files if f["status"] == "downloaded"]
+            copied = sum(1 for f in files if f["status"] == "downloaded")
             return {
                 "remote_dir": remote_dir,
                 "local_dir": str(base.resolve()),
                 "matched": len(items),
-                "downloaded": len(copied),
+                "downloaded": copied,
                 "skipped_same_size": skipped,
-                "conflicts": sum(1 for f in files if f["status"] == "conflict"),
-                "errors": sum(1 for f in files if f["status"] == "error"),
                 "remaining": remaining,
-                "bytes": sum(int(f["size"]) for f in copied),
-                "files": files,
+                **_file_report(files, "downloaded"),
             }
 
         return await manager.call(run, idempotent=True, allow_heavy=allow_while_app_running)
 
-    @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True))
+    @tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True))
     async def storage_mkdir(
         path: FlipperPath,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> str:
-        """Create a directory (its parent must exist). An existing directory is not an error."""
-        await manager.call(lambda dev: dev.storage_mkdir(path), allow_heavy=allow_while_app_running)
-        return f"Directory {path} exists."
+        """Create a directory and its missing parents. An existing directory is not an error."""
 
-    @mcp.tool(annotations=destructive)
+        def run(dev: FlipperDevice) -> str:
+            st = dev.storage_stat(path)  # also refuses a path outside /ext and /int
+            if st is None:
+                _make_dirs(dev, path)
+                return f"Created directory {path}."
+            if st.get("type") != "dir":
+                raise ToolError(f"{path} is a file")
+            return f"Directory {path} exists already."
+
+        return await manager.call(run, allow_heavy=allow_while_app_running)
+
+    @tool(annotations=destructive)
     async def storage_delete(
         path: FlipperPath,
         recursive: Annotated[bool, Field(description="Also delete a non-empty directory with all contents.")] = False,
@@ -3400,13 +4261,20 @@ def create_server(
     ) -> str:
         """Delete a file or directory on the Flipper. Permanent. Requires confirm=true.
 
-        Deleting a missing path is not an error. Storage roots (/, /int, /ext, /any) are refused.
+        A missing path is reported, not an error. Storage roots (/, /int, /ext, /any) are refused.
         """
         _require_confirm(confirm, f"permanently delete {path}{' recursively' if recursive else ''}")
-        await manager.call(lambda dev: dev.storage_delete(path, recursive=recursive), allow_heavy=allow_while_app_running)
-        return f"Deleted {path}."
 
-    @mcp.tool(annotations=destructive)
+        def run(dev: FlipperDevice) -> str:
+            st = dev.storage_stat(path) if path.strip("/").count("/") else {}  # not for the roots, which are refused
+            if st is None:
+                return f"{path} does not exist; nothing was deleted."
+            dev.storage_delete(path, recursive=recursive)
+            return f"Deleted {path}" + (f" ({st['type']}, {st['size']} bytes)." if st.get("type") == "file" else ".")
+
+        return await manager.call(run, allow_heavy=allow_while_app_running)
+
+    @tool(annotations=destructive)
     async def storage_rename(
         old: FlipperPath,
         new: FlipperPath,
@@ -3427,7 +4295,7 @@ def create_server(
         await manager.call(lambda dev: dev.storage_rename(old, new, overwrite=overwrite), allow_heavy=allow_while_app_running)
         return f"Renamed {old} -> {new}."
 
-    @mcp.tool(annotations=ro)
+    @tool(annotations=ro)
     async def storage_md5(
         path: FlipperPath,
         allow_while_app_running: AllowWhileAppRunning = False,
@@ -3435,40 +4303,48 @@ def create_server(
         """MD5 checksum (lowercase hex) of a Flipper file, e.g. to verify an upload."""
         return await manager.call(lambda dev: dev.storage_md5(path), idempotent=True, allow_heavy=allow_while_app_running)
 
-    @mcp.tool(annotations=ro)
+    @tool(annotations=ro)
     async def flipper_format_read(
         path: FlipperPath,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> dict[str, Any]:
         """Read a FlipperFormat file ('Key: value' lines: .sub, .ir, .nfc, settings) as structured data.
 
-        Returns `values`: an ordered dict of key -> value; a key that occurs several times (the
-        Frequency / Hopper_frequency lines of /ext/subghz/assets/setting_user) maps to the list
-        of its values in file order. Comments and blank lines are skipped. Useful files: the
-        current Sub-GHz Read / Read RAW frequency, preset index, hopping, RSSI threshold and
-        autosave live in /ext/subghz/assets/last_subghz.settings (Read and Read RAW share it);
-        the frequency lists in /ext/subghz/assets/setting_user. `warnings` names known
-        inconsistent combinations. Turning Hopping off in the app can leave the last hopper
-        frequency in Frequency instead of setting_user's Default_frequency: check it. Files above 64 KiB are refused (use storage_download).
+        `values` maps each key to its value, or to a list when the key occurs several times; for an infrared
+        remote `signals` lists its buttons instead. `warnings` names
+        known inconsistent settings. Sub-GHz settings: /ext/subghz/assets/last_subghz.settings (Read and Read RAW
+        share it) and setting_user (frequency lists). At most 64 KiB.
         """
 
         def run(dev: FlipperDevice) -> dict[str, Any]:
             text = _read_text_file(dev, path, _FF_MAX_BYTES)
-            values = flipper_format.to_values(flipper_format.parse(text))
+            entries = flipper_format.parse(text)
+            values = flipper_format.to_values([flipper_format.shortened(e) for e in entries])
             result: dict[str, Any] = {
                 "path": path,
                 "filetype": values.get("Filetype"),
                 "version": values.get("Version"),
                 "values": values,
             }
-            warnings = _ff_warnings(path, values)
+            signals = flipper_format.ir_signals(entries)
+            if signals is not None:
+                del result["values"]
+                result["signals"] = signals
+                size = 0
+                for i, button in enumerate(signals):
+                    size += sent_size(button)
+                    if size > MAX_OUTPUT_CHARS:
+                        result["signals"] = signals[:i]
+                        result["note"] = f"{len(signals)} buttons in all; ir_send(path) lists every name"
+                        break
+            warnings = _ff_warnings(path, values) + flipper_format.format_warnings(text)
             if warnings:
                 result["warnings"] = warnings
             return result
 
         return await manager.call(run, idempotent=True, allow_heavy=allow_while_app_running)
 
-    @mcp.tool(annotations=destructive)
+    @tool(annotations=destructive)
     async def flipper_format_set(
         path: FlipperPath,
         key: Annotated[
@@ -3488,18 +4364,11 @@ def create_server(
         confirm: Confirm = False,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> dict[str, Any]:
-        """Change one key of a FlipperFormat file, keeping every other line, comment and the order.
+        """Change one key of a FlipperFormat file and keep every other line. Requires confirm=true.
 
-        A missing key is appended at the end. A key that occurs several times (Frequency in
-        setting_user) needs `index`; the error lists the current values. Filetype and Version
-        are refused. The file is rewritten, so this needs confirm=true (ask the user first).
-        The new content goes to '<path>.mcp-tmp' first, is checked with MD5 and then renamed
-        over the file, so a dropped link never leaves a half-written file. Returns the old value
-        (to undo) and `warnings` for known inconsistent combinations (last_subghz.settings:
-        Hopping true with HoppingThreshold nan hops while the config screen says OFF).
-        Sub-GHz settings: close the Sub-GHz app first (it reads them when it starts and keeps
-        its own copy while it runs); settings fields can depend on each other, so read the file
-        with flipper_format_read before and after.
+        A missing key is appended; for a repeated key give `index` (the error lists the values). Filetype and
+        Version are refused. The new file is written next to the old one, verified and renamed over it. Returns
+        the old value (to undo). Close the app that uses the settings file first.
         """
         path = path.rstrip("/") or path  # a trailing '/' would put the temporary file inside the target
         _require_confirm(confirm, f"change {key} in {path} (the file is rewritten)")
@@ -3512,11 +4381,7 @@ def create_server(
                 raise ToolError(f"{path}: {exc}") from exc
             data = change.text.encode("utf-8")
             if change.action != "unchanged":
-                tmp = path + _FF_TMP_SUFFIX
-                dev.storage_write(tmp, data)
-                if dev.storage_md5(tmp) != hashlib.md5(data).hexdigest():
-                    raise ToolError(f"verifying {tmp} failed (MD5 differs); {path} was not changed")
-                dev.storage_rename(tmp, path, overwrite=True)
+                _replace_remote(dev, path, data)
             values = flipper_format.to_values(flipper_format.parse(change.text))
             result: dict[str, Any] = {
                 "path": path,
@@ -3537,7 +4402,7 @@ def create_server(
 
     # ------------------------------------------------------------------ apps
 
-    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False))
+    @tool(annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False))
     async def subghz_identify(
         path: Annotated[
             str | list[str],
@@ -3554,29 +4419,14 @@ def create_server(
         ] = False,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> dict[str, Any]:
-        """Name the devices in a Sub-GHz RAW / BinRAW capture with rtl_433 (hundreds of decoders).
+        """Name the devices in a Sub-GHz RAW / BinRAW capture with rtl_433 (weather sensors, remotes, tyres).
 
-        Converts the capture to rtl_433 pulse data (Read RAW: packets split at gaps > 20 ms;
-        BinRAW: one packet per Bit_RAW segment; FSK presets as FSK) and runs rtl_433 on this
-        computer (FLIPPER_ZERO_RTL433 = path of rtl_433, else rtl_433 on PATH). Returns `devices`
-        grouped by model + id + channel with `count`, `samples` (decoded fields), `integrity`
-        (rtl_433 mic: CRC > CHECKSUM > PARITY > none), `pulse_spread` and a `verdict`:
-        confirmed (decoded at least twice with nothing suspicious, or once with a CRC and
-        plausible values), unconfirmed (e.g. decoded twice but with an id of 0x0/0xF runs,
-        implausible values or random pulse widths), or likely_noise (a single decode without CRC, an id of 0x0/0xF runs, random pulse
-        widths). Captures of a quiet band contain chance decodes of noise: report only confirmed
-        devices as found. `undecoded` counts the other packets with rtl_433's modulation guesses.
-        A PT2262/Princeton remote (rtl_433 Generic-Remote) gets `flipper_key` with the
-        equivalent Flipper key file. Files the Flipper decoded itself (Princeton, ...) are
-        returned as they are. A Flipper file is read first (over Bluetooth ~10 KB/s: copy big
-        Read RAW files with storage_download and pass local=true). Read-only.
-        BinRAW recorded with an FM (2-FSK) preset is also searched, without rtl_433, for an
-        alternating preamble (>= 16 symbols) followed by Manchester data (both phases, <= 2
-        invalid pairs, ending at a run of >= 6 equal symbols): `manchester.packets` (hex, bits,
-        te_us, baud = 1e6 / TE, data_rate_bps) and, for several packets, `manchester.groups`
-        (same length and first 16 bits; `differing_bits` / `diff` mark the bits that change, e.g.
-        a counter or a checksum). With a list of paths `comparison` groups the packets of all
-        files the same way: a packet seen in several captures comes from a real transmitter.
+        rtl_433 must be installed on this computer. Returns `devices` with `count`, `samples`, `integrity` and a
+        `verdict`: report only `confirmed` ones as found, because noise gives chance decodes. `flipper_key` is an
+        equivalent Flipper key file (PT2262 / Princeton remotes). `manchester` holds packets found without
+        rtl_433 in FM captures (hex, baud; `groups` mark the bits that differ between packets). A list of paths
+        adds `comparison`: a packet seen in several captures comes from a real transmitter. Over Bluetooth copy
+        big files first and pass local=true.
         """
         exe = subghz_analysis.find_rtl433()
         if exe is None:
@@ -3649,7 +4499,7 @@ def create_server(
 
         return await anyio.to_thread.run_sync(analyse_all)
 
-    @mcp.tool(annotations=act)
+    @tool(annotations=act)
     async def app_start(
         name: Annotated[
             str,
@@ -3665,35 +4515,47 @@ def create_server(
                 "'RPC' starts the app in RPC mode for app_load_file/app_button_*."
             ),
         ] = "",
+        close_running: Annotated[
+            bool, Field(description="Close the app that is running first (like app_exit).")
+        ] = False,
         screenshot: Screenshot = True,
-        ascii: Ascii = True,
+        ascii: Ascii = None,
         confirm: Annotated[
             bool,
             Field(
-            description="Required to start JS Runner (js_app) or open a .js script, and to open a file in "
-            "NFC, 125 kHz RFID or iButton (that starts emulation at once). Ask the user first."
-        ),
+                description="Needed for JavaScript, for a file in NFC, 125 kHz RFID or iButton (it emulates at once) "
+                "and for Bluetooth remote apps over Bluetooth. Ask the user first."
+            ),
         ] = False,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> list[Image | str]:
-        """Start a Flipper application directly (no menu navigation) and return its screen.
+        """Start a Flipper app directly (no menus) and return its screen.
 
-        Built-in apps: "Sub-GHz", "125 kHz RFID", "NFC", "Infrared", "GPIO", "iButton", "Bad USB",
-        "U2F", "Apps" (browser for .fap apps). Settings: "Bluetooth", "Desktop", "Power", "Storage",
-        "System", "About", "Passport", "Clock & Alarm", "LCD and Notifications",
-        "Expansion Modules". External apps: a .fap path under /ext/apps (cli_run 'loader list'
-        shows installed names). Only one app can run at a time: call app_exit first if one is
-        running. With args='RPC' the app is bound to the RPC session: do not use cli_run until
-        app_exit (the CLI would close it). Starting JS Runner runs a JavaScript program at once and
-        needs confirm=true.
+        Built-in: "Sub-GHz", "125 kHz RFID", "NFC", "Infrared", "GPIO", "iButton", "Bad USB", "U2F", "Apps";
+        settings pages: "Bluetooth", "Desktop", "Power", "Storage", "System", "About", "Passport", "Clock &
+        Alarm", "LCD and Notifications", "Expansion Modules". Others: a .fap path under /ext/apps. One app runs
+        at a time. With args='RPC' no cli_run until app_exit (the CLI would close the app).
         """
         if is_js_runner(name, args):
-            _require_confirm(confirm, f"run a JavaScript program with {name!r} {args!r}".rstrip())
-        if name in EMULATE_ON_LOAD_APPS and args.strip() and args != "RPC":
-            _require_confirm(confirm, f"{name} starts emulating {args!r} at once when opened with a file")
+            _require_transmit(confirm, f"run a JavaScript program with {name!r} {args!r} (it can transmit)")
+        app = canonical_app(name)
+        if app in EMULATE_ON_LOAD_APPS and args.strip() and args != "RPC":
+            _require_transmit(confirm, f"{app} starts emulating {args!r} at once when opened with a file")
 
         def run(dev: FlipperDevice) -> list[Image | str]:
-            note = _start_app(dev, name, args)
+            if dev.is_ble and _takes_bluetooth(name):
+                _require_confirm(
+                    confirm,
+                    f"{name} turns the Flipper into a Bluetooth keyboard or remote: this Bluetooth link drops, and only "
+                    "a person at the Flipper can close the app again",
+                )
+            closed = ""
+            if close_running and dev.app_is_locked():
+                closed, frame = _exit_app(dev)
+                if dev.app_is_locked():
+                    return _screen_result(dev, frame, ascii=ascii, note=f"{name!r} was not started. {closed}")
+                closed = f"Closed the running app first ({closed}). "
+            note = closed + _start_app(dev, name, args, any_version=confirm)
             # Return only once the app's screen is up, so the next input reaches the app.
             frame = _settle(dev)
             if not screenshot:
@@ -3704,22 +4566,16 @@ def create_server(
         manager.note_activity()  # a freshly started app holds no history yet
         return result
 
-    @mcp.tool(annotations=act)
+    @tool(annotations=act)
     async def app_exit(
-        ascii: Ascii = True,
+        ascii: Ascii = None,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> list[Image | str]:
-        """Close the running app and return to the desktop.
+        """Close the running app and return the screen.
 
-        Tries the RPC exit (works for apps started with args='RPC'); otherwise presses BACK until
-        no app is running and the screen stops changing (max 10 presses). Returns the final screen.
-        If BACK only toggles a confirmation dialog (e.g. Sub-GHz 'Discard Signals?'), it stops
-        with the dialog on screen: read it and answer it with press_button (it may discard
-        unsaved data, so ask the user when in doubt), then call app_exit again.
-        If a short BACK changes nothing (games built on flipperzero-game-engine miss short
-        presses), it continues with held BACK taps. If the app still runs at the end, the note
-        says so: some apps exit only through a menu entry such as 'Exit'. It never sends the
-        loader's exit signal (cli_run 'loader close'), which crashes scene-based apps.
+        Presses BACK until no app runs (an RPC-mode app is closed directly). It stops when BACK only toggles a
+        dialog (answer it with press_button; it may discard data, so ask the user) or when the app needs its own
+        'Exit' entry; the note says which.
         """
 
         def run(dev: FlipperDevice) -> list[Image | str]:
@@ -3728,7 +4584,7 @@ def create_server(
 
         return await manager.call(run, allow_heavy=allow_while_app_running)
 
-    @mcp.tool(annotations=act)
+    @tool(annotations=act)
     async def app_smoke_test(
         name: Annotated[
             str, Field(description="Path of the .fap to test (e.g. '/ext/apps/Games/snake.fap') or an exact app name.")
@@ -3741,16 +4597,10 @@ def create_server(
             ),
         ] = False,
     ) -> list[Image | str]:
-        """Start an app, check it runs, close it, and check the Flipper did not reboot.
+        """Start an app, check that it runs for 3 s, close it, and check that the Flipper did not reboot.
 
-        Steps: no app may be running; read the uptime; start the app (30 s loader timeout for
-        a .fap); let it run ~3 s; check it is running and capture its screen; close it like
-        app_exit (BACK, held BACK for game-engine apps; never `loader close`); read the uptime
-        again (lower = it crashed and rebooted). Returns the app's screen and a verdict. An app
-        that only exits via an 'Exit' menu entry is reported as still running: close it by hand.
-        One app per call; reboot between long series (heap fragmentation makes later .fap loads
-        fail with 'Not enough memory'). Over Bluetooth there is no uptime (no CLI): a crash shows
-        as the link dropping instead.
+        Returns PASS, FAIL or INCOMPLETE (runs, but BACK does not close it) and the app's screen. No other app
+        may be running. Reboot between long series: memory fragments.
         """
         stem = name.rsplit("/", 1)[-1].removesuffix(".fap").lower()
         risky = _SMOKE_TEST_RISKY.get(stem)
@@ -3765,7 +4615,7 @@ def create_server(
             uptime_after = None
             step = "start"
             try:
-                note = _start_app(dev, name, "")
+                note = _start_app(dev, name, "")  # confirm is about USB and GPIO, not about the version
                 step = "run"
                 dev.sleep(_SMOKE_RUN_S)
                 running = dev.app_is_locked()
@@ -3803,15 +4653,9 @@ def create_server(
 
         return await manager.call(run)
 
-    @mcp.tool(annotations=ro)
+    @tool(annotations=ro)
     async def app_status() -> dict[str, Any]:
-        """Whether an app is running and its name.
-
-        The name lookup briefly uses the CLI, except while an RPC-mode app runs (rpc_app_state
-        'started'): then the name given to app_start is reported, so the app keeps running.
-        Over Bluetooth (no CLI) the name is the one given to app_start (app_name_note says it
-        may be stale); an app opened another way is reported as '(unknown app)'.
-        """
+        """Whether an app is running, and its name (over Bluetooth only the name given to app_start)."""
 
         def run(dev: FlipperDevice) -> dict[str, Any]:
             running = dev.app_is_locked()
@@ -3829,7 +4673,7 @@ def create_server(
 
         return await manager.call(run, idempotent=True)
 
-    @mcp.tool(annotations=act)
+    @tool(annotations=act)
     async def app_load_file(
         path: FlipperPath,
         confirm: Annotated[
@@ -3840,23 +4684,22 @@ def create_server(
             ),
         ] = False,
     ) -> list[Image | str]:
-        """Make the running RPC-mode app (started with app_start(name, args='RPC')) load a file,
-        e.g. a .sub/.ir/.nfc file, then return the screen.
+        """Make the running RPC-mode app (app_start(name, args='RPC')) load a file, then return the screen.
 
-        NFC, 125 kHz RFID and iButton start emulating immediately on load (they have no virtual
-        buttons), so for them this needs confirm=true; app_exit stops the emulation. Infrared loads
-        only one file per start: for another remote call app_exit and app_start again.
+        NFC, 125 kHz RFID and iButton start emulating at once, so they need confirm=true; app_exit stops it.
+        Infrared loads one file per start.
         """
 
         def run(dev: FlipperDevice) -> list[Image | str]:
-            if dev.rpc_app_name in EMULATE_ON_LOAD_APPS:
-                _require_confirm(confirm, f"{dev.rpc_app_name} starts emulating {path} as soon as it is loaded")
+            app = canonical_app(dev.rpc_app_name or "")
+            if app in EMULATE_ON_LOAD_APPS:
+                _require_transmit(confirm, f"{app} starts emulating {path} as soon as it is loaded")
             dev.app_load_file(path)
             return _screen_result(dev, _settle(dev), note=f"Loaded {path}")
 
         return await manager.call(run)
 
-    @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True))
+    @tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True))
     async def app_button_press(
         args: Annotated[
             str,
@@ -3867,33 +4710,35 @@ def create_server(
             ),
         ] = "",
         index: Annotated[int, Field(ge=0, description="Button index, used when args is empty.")] = 0,
+        hold_ms: Annotated[
+            int, Field(ge=0, le=MAX_APP_BUTTON_HOLD_MS, description="Keep it pressed this long; 0 = one short press.")
+        ] = 0,
         confirm: Annotated[
             bool,
             Field(description="Must be true: this can transmit radio/IR signals. Ask the user first."),
         ] = False,
     ) -> str:
-        """Press a virtual button of the running RPC-mode app (e.g. send an IR signal or start
-        Sub-GHz / RFID emulation of the loaded file). Call app_button_release afterwards.
-        This transmits radio/IR signals (Sub-GHz transmits immediately), so it requires
-        confirm=true after asking the user. For Sub-GHz prefer subghz_tx_file; on Momentum and
-        RogueMaster firmware a Sub-GHz press is refused because ending it crashes the Flipper.
-        """
-        _require_confirm(confirm, f"press app button {args or index!r} (may transmit radio/IR signals)")
-        await manager.call(lambda dev: dev.app_button_press(args, index))
-        return f"Pressed app button {args or index!r}; call app_button_release to stop."
+        """Press a virtual button of the running RPC-mode app, e.g. an IR remote's button by name.
 
-    @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True))
+        It transmits, so it needs confirm=true (ask the user), and always lets go of the button again. For a saved
+        infrared remote ir_send does everything in one call; for Sub-GHz use subghz_tx_file.
+        """
+        _require_transmit(confirm, f"press app button {args or index!r} (may transmit radio/IR signals)")
+        await manager.call(lambda dev: dev.app_button_click(args, index, hold_ms=hold_ms))
+        return f"Pressed app button {args or index!r}" + (f" for {hold_ms} ms." if hold_ms else ".")
+
+    @tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True))
     async def subghz_tx_file(
         path: FlipperPath,
         repeat: Annotated[
-            int,
+            int | None,
             Field(
                 ge=1,
                 le=SUBGHZ_TX_MAX_REPEAT,
-                description="Protocol repeats for key files (10 is about a short button press); "
-                "number of replays for RAW files.",
+                description="Key file: protocol repeats (default 10, a short button press). RAW file: replays of the "
+                "whole recording (default 1).",
             ),
-        ] = SUBGHZ_TX_DEFAULT_REPEAT,
+        ] = None,
         device: Annotated[
             Literal["auto", 0, 1],
             Field(
@@ -3906,69 +4751,135 @@ def create_server(
             Field(description="Must be true: this transmits on a radio band. Ask the user first."),
         ] = False,
     ) -> dict[str, Any]:
-        """Transmit a saved Sub-GHz file (.sub, key or RAW) and wait until it has been sent.
+        """Transmit a saved Sub-GHz file (.sub, key or RAW) and wait until it was sent. USB only.
 
-        Uses the CLI command `subghz tx_from_file`, which sends a fixed number of repeats and
-        stops by itself. Works on official, Unleashed and Momentum firmware, and it is the safe
-        way to transmit on Momentum/RogueMaster, where a Sub-GHz RPC button press crashes the
-        Flipper. Before sending it clears the firmware's leftover "custom button" state (on
-        Momentum/Unleashed a stale value makes key files send a different button and rewrites
-        the file), and it restores a key file the firmware changed. Returns sent (false if the
-        firmware refused, e.g. region lock), frequency, protocol, the radio actually used,
-        file_restored, warning (if any) and the CLI output. Refused while an RPC-mode app runs
-        (app_exit first). The path must not contain spaces. USB only (Bluetooth carries no CLI).
+        Sends a fixed number of repeats and stops; the safe way to transmit on every firmware. Without confirm it
+        says what would be sent: protocol, frequency and, for a recording, the time on air (at most 120 s). Returns
+        `sent` (false: the firmware refused, e.g. region lock), the radio used and warnings; `counter_advanced` = a
+        rolling code moved on, as it must; `interrupted` = stopped on time-out after it had begun: do not repeat it
+        without asking. Close an RPC-mode app first.
         """
         manager.require_usb("subghz_tx_file")
-        _require_confirm(confirm, f"transmit {path} on Sub-GHz ({repeat} repeats)")
+        if not confirm or policy.no_tx:
+            info = await manager.call(lambda dev: dev.subghz_tx_info(path, repeat=repeat), idempotent=True)
+            what = f"transmit {path} on Sub-GHz: {info['protocol'] or 'unknown protocol'}"
+            if info["frequency"]:
+                what += f" at {int(info['frequency']) / 1e6:g} MHz"
+            if info["total_air_time_s"] is not None:
+                what += f", {info['repeat']}x the recording = {info['total_air_time_s']:.1f} s on air"
+            else:
+                what += f", {info['repeat']} repeats"
+            _require_transmit(confirm, what)
         dev_arg = None if device == "auto" else int(device)
         return await manager.call(lambda dev: dev.subghz_tx_file(path, repeat=repeat, device=dev_arg))
 
-    @mcp.tool(annotations=act)
+    @tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True))
+    async def ir_send(
+        path: Annotated[str, Field(description="Saved remote, e.g. /ext/infrared/TV.ir.")],
+        button: Annotated[
+            str | list[str] | None,
+            Field(description="Button name, or several to press in order. Omit to list the buttons."),
+        ] = None,
+        repeat: Annotated[int, Field(ge=1, le=50, description="Press the button(s) this many times.")] = 1,
+        confirm: Annotated[
+            bool, Field(description="Must be true to send: this transmits infrared. Ask the user first.")
+        ] = False,
+    ) -> dict[str, Any]:
+        """Send a button of a saved infrared remote by its name ("Power", "Vol_up").
+
+        Starts the Infrared app in the background, presses the button(s) and closes it. Without `button` it only
+        lists the names (no confirm needed). Works over USB and Bluetooth. No other app may be running.
+        """
+        wanted = [] if button is None else [button] if isinstance(button, str) else list(button)
+
+        def buttons(dev: FlipperDevice) -> list[str]:
+            signals = flipper_format.ir_signals(flipper_format.parse(_read_text_file(dev, path, _IR_MAX_BYTES)))
+            if signals is None:
+                raise ToolError(f"{path} is not an infrared remote (its Filetype is not 'IR signals file')")
+            return [str(s["name"]) for s in signals]
+
+        names = await manager.call(buttons, idempotent=True, allow_heavy=False)
+        if not wanted:
+            return {"path": path, "buttons": names}
+        chosen: list[str] = []
+        for want in wanted:
+            same = [n for n in names if n == want] or [n for n in names if _letters_digits(n) == _letters_digits(want)]
+            if not same:
+                raise ToolError(f"{path} has no button {want!r}. Buttons: {', '.join(names)}")
+            chosen.append(same[0])
+        _require_transmit(confirm, f"send infrared: {', '.join(chosen)} of {path}" + (f", {repeat}x" if repeat > 1 else ""))
+
+        def run(dev: FlipperDevice) -> int:
+            if dev.app_is_locked():
+                raise ToolError("Another app is running: close it with app_exit first.")
+            sent = 0
+            dev.app_start("Infrared", "RPC")
+            try:
+                dev.app_load_file(path)
+                for _ in range(repeat):
+                    for name in chosen:
+                        if sent:
+                            dev.sleep(_IR_GAP_S)
+                        dev.app_button_click(name)
+                        sent += 1
+            except FlipperError as exc:
+                if isinstance(exc, (FlipperDisconnected, FlipperCancelled)):
+                    raise
+                raise FlipperError(f"{exc}. Buttons sent before this: {sent}") from exc
+            finally:
+                if dev.transport.is_open:
+                    with suppress(FlipperError):
+                        dev.app_exit()
+            return sent
+
+        return {"path": path, "sent": chosen, "repeat": repeat, "presses": await manager.call(run)}
+
+    @tool(annotations=act)
     async def app_button_release() -> str:
-        """Release the virtual app button pressed with app_button_press (stops sending/emulating)."""
+        """Release a virtual app button that is still pressed, e.g. after an error (stops sending)."""
         await manager.call(lambda dev: dev.app_button_release())
         return "Released app button."
 
     # ------------------------------------------------------------------ desktop
 
-    @mcp.tool(annotations=act)
+    @tool(annotations=act)
     async def desktop_unlock(
         confirm: Annotated[
             bool,
             Field(
-                description="Required over Bluetooth: there the lock may be a PIN lock, and unlocking skips the "
-                "PIN. Ask the user first."
+                description="Required where this opens a PIN lock without the PIN (Bluetooth). Ask the user first."
             ),
         ] = False,
         allow_while_app_running: AllowWhileAppRunning = False,
     ) -> list[Image | str]:
-        """Unlock the Flipper's desktop lock (screen shows 'Locked'). Returns the screen.
+        """Unlock the Flipper's desktop. Returns the screen.
 
-        Over USB this works for locks without a PIN: a PIN-locked Flipper turns off USB entirely,
-        so it cannot be controlled until the user unlocks it on the device. Over Bluetooth the
-        firmware unlocks even a PIN lock without asking for the PIN (anyone with a paired
-        computer can), so there it needs confirm=true after asking the user.
+        Over USB this works for locks without a PIN (a PIN lock turns USB off: the user must unlock the device).
+        Over Bluetooth it bypasses a PIN on official and Unleashed firmware, so there it needs confirm=true;
+        Momentum and RogueMaster refuse Bluetooth RPC while PIN-locked.
         """
 
         def run(dev: FlipperDevice) -> list[Image | str]:
-            if not dev.is_locked():
+            state = dev.lock_state()
+            if state == "unlocked":
                 return _screen_result(dev, dev.screenshot(), note="Desktop was not locked")
-            if dev.is_ble:
-                _require_confirm(confirm, "unlock over Bluetooth (this also bypasses a PIN lock without the PIN)")
-            dev.unlock()
-            return _screen_result(dev, _settle(dev), note="Desktop unlocked")
+            if state == "pin" or (dev.is_ble and state == "locked"):
+                _require_confirm(confirm, "unlock the Flipper (this also opens a PIN lock without the PIN)")
+            dev.unlock()  # does nothing when it is not locked
+            note = "Desktop unlocked" if state != "unknown" else "Sent the unlock request (this firmware does not tell a lock without PIN)"
+            return _screen_result(dev, _settle(dev), note=note)
 
         return await manager.call(run, allow_heavy=allow_while_app_running)
 
     # ------------------------------------------------------------------ gpio
 
-    @mcp.tool(annotations=ro)
+    @tool(annotations=ro)
     async def gpio_read(pin: Pin) -> dict[str, Any]:
         """Read the logic level (0/1) of a GPIO pin configured as input (see gpio_set_mode)."""
         value = await manager.call(lambda dev: dev.gpio_read(pin), idempotent=True)
         return {"pin": pin, "value": value}
 
-    @mcp.tool(annotations=destructive)
+    @tool(annotations=destructive)
     async def gpio_write(
         pin: Pin,
         value: Annotated[Literal[0, 1], Field(description="0 = low (0 V), 1 = high (3.3 V).")],
@@ -3981,7 +4892,7 @@ def create_server(
         await manager.call(lambda dev: dev.gpio_write(pin, value))
         return f"{pin} set to {value}."
 
-    @mcp.tool(annotations=destructive)
+    @tool(annotations=destructive)
     async def gpio_set_mode(
         pin: Pin,
         mode: Annotated[Literal["input", "output"], Field(description="Pin direction.")],
@@ -4010,7 +4921,7 @@ def create_server(
         await manager.call(run)
         return f"{pin} configured as {mode}" + (f" with pull {pull}" if pull else "") + "."
 
-    @mcp.tool(annotations=destructive)
+    @tool(annotations=destructive)
     async def gpio_otg(
         on: Annotated[
             bool | None,
@@ -4019,7 +4930,7 @@ def create_server(
         confirm: Annotated[bool, Field(description="Required to change the state. Ask the user first.")] = False,
     ) -> dict[str, Any]:
         """Report or switch the 5 V OTG power output on GPIO header pin 1 (powers external modules).
-        Changing it requires confirm=true.
+        Changing it requires confirm=true. It stays off while USB powers the Flipper; see `note`.
         """
         if on is not None:
             _require_confirm(confirm, f"turn 5 V OTG output {'on' if on else 'off'}")
@@ -4027,7 +4938,16 @@ def create_server(
         def run(dev: FlipperDevice) -> dict[str, Any]:
             if on is not None:
                 dev.gpio_set_otg(on)
-            return {"otg_5v": dev.gpio_get_otg()}
+            result: dict[str, Any] = {"otg_5v": dev.gpio_get_otg()}
+            if on and not result["otg_5v"]:
+                dev.sleep(0.3)  # the power service switches it, not the RPC call
+                result["otg_5v"] = dev.gpio_get_otg()
+            if on and not result["otg_5v"]:
+                result["note"] = (
+                    "Not switched on. While USB powers the Flipper, the firmware keeps this output off and switches it on "
+                    "when the cable is unplugged. gpio_otg(on=false) cancels that."
+                )
+            return result
 
         return await manager.call(run)
 
@@ -4045,14 +4965,127 @@ def _log_level_name() -> Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"
     return "WARNING"
 
 
-def main() -> None:
-    """Console entry point: log to stderr and serve MCP over stdio."""
+def _close_on_signal(manager: DeviceManager) -> None:
+    """Close the link when the client stops the server with SIGTERM (or Ctrl+C in a terminal).
+
+    Python would end at once: a held key stays down, and on Linux the Bluetooth link stays open, so
+    the Flipper does not advertise any more. The process ends here because the MCP loop would go
+    on waiting for its stdin.
+    """
+
+    stopping = threading.Lock()
+
+    def stop(signum: int, _frame: Any = None) -> None:
+        if not stopping.acquire(blocking=False):
+            return  # on its way in the other thread
+        dev = manager.device
+        if dev is not None:
+            if (event := dev.transport.cancel_event) is not None:
+                event.set()  # the running call stops and gives the link free
+            closer = threading.Thread(target=dev.close, name="flipper-shutdown", daemon=True)
+            closer.start()
+            closer.join(_SHUTDOWN_GRACE_S)
+        os._exit(128 + signum)
+
+    signals = (signal.SIGTERM, signal.SIGINT)
+    for signum in signals:
+        signal.signal(signum, stop)
+    if sys.platform == "win32":
+        return
+    # Python runs the handler only when the main thread wakes up. A signal that comes just before the
+    # MCP loop goes to sleep would wait for the next message, so another thread is told as well.
+    reader, writer = os.pipe()
+    os.set_blocking(writer, False)
+    signal.set_wakeup_fd(writer, warn_on_full_buffer=False)
+
+    def watch() -> None:
+        while True:
+            for number in os.read(reader, 64):
+                if number in signals:
+                    stop(number)
+
+    threading.Thread(target=watch, name="flipper-signals", daemon=True).start()
+
+
+def _doctor_main() -> int:
+    """``flipper-zero-mcp --doctor``: print the report; exit code 1 when something is broken."""
+    bluetooth = _env_transport() == "ble"
+    checks = host_checks(bluetooth=bluetooth, port=_env_port())
+    dev: FlipperDevice | None = None
+    try:
+        dev = DeviceManager()._open_device()
+        checks = connected(checks) + device_checks(dev)
+    except (FlipperError, ValueError, OSError) as exc:
+        checks.append({"name": "connection", "status": "fail", "detail": _explain(exc, ble=bluetooth)})
+    finally:
+        if dev is not None:
+            dev.close()
+    print(format_report(checks))  # noqa: T201 - no MCP client on stdout here
+    return 0 if doctor_summary(checks)["ok"] else 1
+
+
+def _simulate(firmware: str) -> None:
+    """``--simulate``: the real server on the simulated Flipper of the test suite."""
+    from flipper_zero_mcp.testing.fake_flipper import FakeFlipper
+    from flipper_zero_mcp.testing.firmware_profiles import PROFILES
+
+    profile = next((p for p in PROFILES if p.name == firmware.strip().lower()), None)
+    if profile is None:
+        print(f"unknown firmware {firmware!r}; known: {', '.join(p.name for p in PROFILES)}", file=sys.stderr)  # noqa: T201
+        sys.exit(2)
+    fake = FakeFlipper(name="Simulated", profile=profile)
+
+    def device() -> FlipperDevice:
+        fake.reconnect()  # after a simulated reboot the port is there again
+        return FlipperDevice.open("simulated", serial_factory=lambda _port: fake)
+
+    def no_bluetooth(*_args: Any) -> Any:
+        raise FlipperUnsupported("not available in the simulation: it never touches the computer's Bluetooth or ports")
+
+    server = create_server(
+        device_factory=device,
+        ble=BleBackend(open=no_bluetooth, scan=no_bluetooth, pair=no_bluetooth, unpair=no_bluetooth),
+    )
+    manager: DeviceManager = server.manager  # type: ignore[attr-defined]
+    manager.transport, manager.ble_address, manager.port = "usb", None, "simulated"  # whatever the environment says
+    _close_on_signal(manager)
+    server.run()
+
+
+_USAGE = """\
+usage: flipper-zero-mcp [--doctor | --simulate FIRMWARE | --version | --help]
+
+Without arguments: serve MCP over stdin/stdout; an MCP client starts it this way.
+  --doctor   check port, permissions, connection, firmware and SD card, and say how to fix problems
+  --simulate FIRMWARE
+             serve MCP for a simulated Flipper, to try the server without hardware. FIRMWARE is official, momentum,
+             unleashed or roguemaster. Files exist only until the server ends, and nothing is ever transmitted.
+  --version  print the version
+
+The server is configured with environment variables (FLIPPER_ZERO_PORT, FLIPPER_ZERO_TRANSPORT, ...):
+https://github.com/Cir0cuit/Flipper-Zero-MCP/blob/main/docs/CONFIGURATION.md"""
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Console entry point: log to stderr and serve MCP over stdio (or run ``--doctor``)."""
+    args = sys.argv[1:] if argv is None else argv
     level = _log_level_name()
     logging.basicConfig(
         level=getattr(logging, level),
         stream=sys.stderr,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    if args:
+        if args == ["--doctor"]:
+            sys.exit(_doctor_main())
+        if args[0] == "--simulate" and len(args) == 2:
+            _simulate(args[1])
+            return
+        if args == ["--version"]:
+            print(f"flipper-zero-mcp {__version__}")  # noqa: T201
+            return
+        print(_USAGE, file=sys.stdout if args in (["--help"], ["-h"]) else sys.stderr)  # noqa: T201
+        sys.exit(0 if args in (["--help"], ["-h"]) else 2)
     logger.info(
         "starting flipper MCP server %s (transport=%s, port=%s, ble address=%s)",
         __version__,
@@ -4060,7 +5093,9 @@ def main() -> None:
         _env_port() or "auto",
         _env_ble_address(),
     )
-    create_server().run()
+    server = create_server()
+    _close_on_signal(server.manager)  # type: ignore[attr-defined]
+    server.run()
 
 
 if __name__ == "__main__":  # pragma: no cover

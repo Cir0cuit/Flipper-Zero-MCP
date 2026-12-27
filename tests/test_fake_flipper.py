@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import tarfile
 import threading
 import time
+from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 import serial
@@ -20,6 +23,18 @@ from flipper_zero_mcp.proto import (
     property_pb2,
     storage_pb2,
     system_pb2,
+)
+from flipper_zero_mcp.testing.firmware_profiles import (
+    DEFAULT,
+    MOMENTUM,
+    OFFICIAL,
+    PROFILES,
+    ROGUEMASTER,
+    UNLEASHED,
+    FirmwareProfile,
+    fap_manifest,
+    make_fap,
+    profile_for_fork,
 )
 from tests.fake_flipper import (
     MENU_ITEMS,
@@ -870,3 +885,381 @@ def test_ble_take_leaves_the_output_of_a_newer_session() -> None:
         assert fake.ble_take(512, 0.05, new)
     finally:
         fake.close()
+
+
+# ------------------------------------------------------------------------------------ firmware profiles
+
+each_profile = pytest.mark.parametrize("profile", PROFILES, ids=lambda p: p.name)
+
+
+@pytest.fixture
+def real(profile: FirmwareProfile) -> Iterator[FakeFlipper]:
+    """The fake with the firmware of the test's ``profile`` parameter."""
+    flipper = FakeFlipper(profile=profile)
+    try:
+        yield flipper
+    finally:
+        flipper.shutdown()
+
+
+def enter(fake: FakeFlipper) -> Rpc:
+    sync(fake)
+    client = Rpc(fake)
+    client.enter()
+    return client
+
+
+def start_app(rpc: Rpc, name: str, args: str = "") -> int:
+    request = application_pb2.StartRequest(name=name, args=args)
+    return rpc.one(flipper_pb2.Main(app_start_request=request)).command_status
+
+
+def ascii_event(value: int) -> flipper_pb2.Main:
+    return flipper_pb2.Main(gui_send_ascii_event_request=gui_pb2.SendAsciiEventRequest(value=value))
+
+
+def test_the_fake_shares_no_firmware_knowledge_with_the_server() -> None:
+    """Regression: the keyboard came from the server's own layout_for_fork, which hid its mistakes."""
+    import flipper_zero_mcp.testing as testing
+
+    for name in ("fake_flipper", "fake_keyboard", "firmware_profiles"):
+        tree = ast.parse((Path(testing.__file__).parent / f"{name}.py").read_text(encoding="utf-8"))
+        imported = {n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+        ours = {m for m in imported if m.startswith("flipper_zero_mcp")}
+        assert all(m.startswith(("flipper_zero_mcp.testing", "flipper_zero_mcp.proto")) for m in ours), ours
+
+
+def test_fork_is_a_shortcut_for_a_profile() -> None:
+    assert profile_for_fork("Official") is DEFAULT
+    assert profile_for_fork("RM").origin_fork == profile_for_fork("RogueMaster").origin_fork == "RM"
+    assert profile_for_fork("Momentum").ascii_events and profile_for_fork("Momentum").main_menu == DEFAULT.main_menu
+    other = profile_for_fork("Xtreme")
+    assert other.origin_fork == "Xtreme" and other.custom_buttons and not other.ascii_events
+    with pytest.raises(ValueError):
+        FakeFlipper(profile=OFFICIAL, fork="RM")
+    flipper = FakeFlipper()
+    try:
+        assert flipper.fork == "Official" and flipper.profile is DEFAULT
+        flipper.fork = "RM"
+        assert flipper.ui.fork == "RM" and flipper.profile.ranged_reads
+    finally:
+        flipper.shutdown()
+
+
+@each_profile
+def test_profile_identity(real: FakeFlipper, profile: FirmwareProfile) -> None:
+    banner = read_until(real, PROMPT).decode()
+    assert f"Firmware version: {profile.branch} {profile.version} ({profile.commit} built on" in banner
+    assert profile.docs_url in banner and "|___||_|_\\   \\___|" in banner
+    dotted = dict(line.split(":", 1) for line in cli(real, "info device").splitlines())
+    dotted = {k.strip(): v.strip() for k, v in dotted.items()}
+    assert len(dotted) == 60 and dotted["firmware.origin.fork"] == profile.origin_fork
+    assert dotted["enclave.keys.valid"] == "10" and dotted["system.lock"] == "0"
+    rpc = Rpc(real)
+    rpc.enter()
+    parts = rpc.call(flipper_pb2.Main(system_device_info_request=system_pb2.DeviceInfoRequest()))
+    info = {p.system_device_info_response.key: p.system_device_info_response.value for p in parts}
+    assert len(info) == 60 and info["firmware_version"] == profile.version
+    assert info["enclave_valid_keys"] == "10" and info["protobuf_version_minor"] == str(profile.protobuf[1])
+    version = rpc.one(flipper_pb2.Main(system_protobuf_version_request=system_pb2.ProtobufVersionRequest()))
+    reply = version.system_protobuf_version_response
+    assert (reply.major, reply.minor) == profile.protobuf
+
+
+@each_profile
+def test_profile_cli(real: FakeFlipper, profile: FirmwareProfile) -> None:
+    sync(real)
+    unknown = cli(real, "uptme")
+    assert "could not find command `uptme`, " in unknown
+    assert ("did you mean `uptime`?" in unknown) is (profile in (MOMENTUM, ROGUEMASTER))
+    assert "try `help`" in cli(real, "zzzzzzzzzzzz")
+    listed = cli(real, "help")
+    assert ("neofetch" in listed, "src" in listed) == (True, profile in (MOMENTUM, ROGUEMASTER))
+    assert cli(real, "loader open GPIO") == ""
+    refused = "this command cannot be run while an application is open"
+    assert refused in cli(real, "subghz rx 433920000 0") and refused in cli(real, "vibro 1")
+    assert (refused in cli(real, "uptime")) is (profile in (MOMENTUM, ROGUEMASTER))
+    assert ", Uptime: 0h0m" in cli(real, "top 0")  # runs beside an app everywhere
+    assert "Heap: total" in cli(real, "top 0")
+    real.write(b"top\r")
+    read_until(real, b"%CPU")
+    real.write(b"\x03")
+    read_until(real, PROMPT)
+
+
+@each_profile
+def test_profile_loader(real: FakeFlipper, profile: FirmwareProfile) -> None:
+    sync(real)
+    listed = cli(real, "loader list")
+    assert listed.split("\r\n")[0] == "Apps:"
+    assert ("Ext Settings:" in listed) is (profile is UNLEASHED)
+    assert ("\tNFC\r\n" in listed) is (profile in (MOMENTUM, ROGUEMASTER))
+
+    def running_after(name: str, args: str = "") -> str:
+        out = cli(real, f'loader open "{name}" {args}'.strip())
+        info = cli(real, "loader info")
+        cli(real, "loader close")
+        return out.strip() or info.split('"')[1]
+
+    assert running_after("NFC") == "NFC"
+    assert running_after("nfc") == 'Application "nfc" not found'  # appids only name built-in apps
+    assert running_after("updater_app") == "UpdaterApp"
+    assert running_after("subghz") == ("Sub-GHz" if profile is UNLEASHED else 'Application "subghz" not found')
+    assert running_after("Bad USB") == ("Bad KB" if profile in (MOMENTUM, ROGUEMASTER) else "Bad USB")
+    assert running_after("/ext/apps/NFC/nfc.fap") == "NFC"  # the manifest's name, not the path
+    if profile is OFFICIAL:
+        assert running_after("js_app") == running_after("JS Runner") == "JS Runner"
+    else:
+        assert running_after("JS Runner") == 'Application "JS Runner" not found'
+        folder = "Main" if profile is ROGUEMASTER else "assets"
+        assert running_after(f"/ext/apps/{folder}/js_app.fap") == "JS Runner"
+    real.fs["/ext/apps/Tools/mine.fap"] = make_fap("My tool", profile.api)
+    assert running_after("/ext/apps/Tools/mine.fap") == "My tool"
+    real.fs["/ext/apps/Tools/raw.fap"] = b"no manifest"
+    assert running_after("/ext/apps/Tools/raw.fap") == "/ext/apps/Tools/raw.fap"
+
+
+@pytest.mark.parametrize("profile", [OFFICIAL, MOMENTUM, ROGUEMASTER], ids=lambda p: p.name)
+def test_loader_open_with_quoted_arguments(real: FakeFlipper, profile: FirmwareProfile) -> None:
+    sync(real)
+    cli(real, 'loader open NFC "/ext/nfc/My Card.nfc"')
+    assert real.ui.app_args == ('"/ext/nfc/My Card.nfc"' if profile is MOMENTUM else "/ext/nfc/My Card.nfc")
+
+
+@each_profile
+def test_fap_for_another_api(real: FakeFlipper, profile: FirmwareProfile) -> None:
+    data = make_fap("Old", (profile.api[0] - 1, 3))
+    assert fap_manifest(data) == ("Old", (profile.api[0] - 1, 3)) and fap_manifest(b"\x7fELF") is None
+    real.fs["/ext/apps/Tools/old.fap"] = data
+    rpc = enter(real)
+    if profile is OFFICIAL:
+        assert start_app(rpc, "/ext/apps/Tools/old.fap") == 16  # ERROR_APP_CANT_START
+        assert start_app(rpc, "NFC") == 0
+    else:  # "App Too Old, continue anyways?" blocks the RPC thread
+        rpc.send(
+            flipper_pb2.Main(app_start_request=application_pb2.StartRequest(name="/ext/apps/Tools/old.fap"))
+        )
+        rpc.send(flipper_pb2.Main(system_ping_request=system_pb2.PingRequest()))
+        assert rpc.recv(0.3) is None
+
+
+def test_without_an_sd_card() -> None:
+    for profile in (OFFICIAL, MOMENTUM):
+        flipper = FakeFlipper(profile=profile, sd_present=False)
+        try:
+            sync(flipper)
+            assert "Uptime" in cli(flipper, "uptime") if profile is OFFICIAL else "could not find" in cli(flipper, "uptime")
+            assert "could not find command" in cli(flipper, "subghz")
+            assert cli(flipper, "storage list /ext") == "Storage error: filesystem not ready\r\n"
+            rpc = Rpc(flipper)
+            rpc.enter()
+            assert start_app(rpc, "NFC") == 15
+            stat = flipper_pb2.Main(storage_stat_request=storage_pb2.StatRequest(path="/ext/nfc"))
+            assert rpc.one(stat).command_status == 5
+        finally:
+            flipper.shutdown()
+
+
+@each_profile
+def test_profile_locks(real: FakeFlipper, profile: FirmwareProfile) -> None:
+    rpc = enter(real)
+    is_locked = flipper_pb2.Main(desktop_is_locked_request=desktop_pb2.IsLockedRequest())
+    rpc.one(flipper_pb2.Main(desktop_status_subscribe_request=desktop_pb2.StatusSubscribeRequest()))
+    real.lock()
+    status = rpc.recv()
+    assert status is not None and status.desktop_status.locked  # the broadcast is right everywhere
+    silent = profile in (MOMENTUM, ROGUEMASTER)
+    assert rpc.one(is_locked).command_status == (1 if silent else 0)
+    parts = rpc.call(flipper_pb2.Main(property_get_request=property_pb2.GetRequest(key="devinfo.system.lock")))
+    assert parts[0].property_get_response.value == ("0" if silent else "1")
+    assert rpc.one(flipper_pb2.Main(desktop_unlock_request=desktop_pb2.UnlockRequest())).command_status == 0
+    assert not real.locked
+    real.lock(pin=True)
+    assert real.lock_flag
+    for _ in range(3):
+        for type_ in (0, 2, 1):
+            real.physical_input(5, type_)
+    assert real.locked  # BACK x3 does not open a PIN lock
+    with pytest.raises(serial.SerialException):
+        real.read(1)
+    real.reconnect()
+    assert not real.locked and not real.ui.pin_locked
+
+
+@pytest.mark.parametrize("profile", [OFFICIAL, MOMENTUM], ids=lambda p: p.name)
+def test_rpc_session_while_pin_locked(real: FakeFlipper, profile: FirmwareProfile) -> None:
+    """With "allow locked RPC" half set: the CLI is there, Momentum refuses the session."""
+    sync(real)
+    real.ui.locked = real.ui.pin_locked = True
+    real.write(b"start_rpc_session\r")
+    if profile is MOMENTUM:
+        assert b"Session start error" in read_until(real, PROMPT)
+    else:
+        read_until(real, b"start_rpc_session\r\n")
+        assert real.mode == "rpc"
+
+
+@each_profile
+def test_ascii_events(real: FakeFlipper, profile: FirmwareProfile) -> None:
+    rpc = enter(real)
+    real.ui._open_text_input()
+    if not profile.ascii_events:
+        rpc.send(ascii_event(0x41))
+        error = rpc.recv()
+        assert error is not None and (error.command_id, error.command_status) == (0, 2)  # ERROR_DECODE
+        assert real.mode == "rpc_closing" and real.ui.keyboard.text == ""
+        return
+    for char in "A-b\r":
+        assert rpc.one(ascii_event(ord(char))).command_status == 0
+    assert real.ui.entered_text == "A-b"
+    assert rpc.one(ascii_event(0x100)).command_status == 15
+    # A view without the callback gets a key for CR, BS and ESC and ignores the rest.
+    real.ui.reset()
+    assert rpc.one(ascii_event(0x78)).command_status == 0
+    assert real.ui.screen == "desktop"
+    rpc.one(ascii_event(0x0D))
+    assert real.ui.screen == "menu"
+    rpc.one(ascii_event(0x1B))
+    assert real.ui.screen == "desktop"
+
+
+@each_profile
+def test_ranged_reads(real: FakeFlipper, profile: FirmwareProfile) -> None:
+    rpc = enter(real)
+    data = bytes(range(256)) * 5
+    real.fs["/ext/a.bin"] = data
+
+    def read(offset: int, size: int) -> tuple[bytes, set[bool]]:
+        request = storage_pb2.ReadRequest(path="/ext/a.bin", offset=offset, size=size)
+        parts = [p.storage_read_response for p in rpc.call(flipper_pb2.Main(storage_read_request=request))]
+        return b"".join(p.file.data for p in parts), {p.ranged for p in parts}
+
+    ranged = profile in (UNLEASHED, ROGUEMASTER)
+    assert profile.ranged_reads is ranged
+    assert read(100, 600) == ((data[100:700], {True}) if ranged else (data, {False}))
+    assert read(1000, 0) == ((data[1000:], {True}) if ranged else (data, {False}))
+    assert read(9999, 5) == ((b"", {True}) if ranged else (data, {False}))
+
+
+@each_profile
+def test_forged_rpc_arguments(real: FakeFlipper, profile: FirmwareProfile) -> None:
+    rpc = enter(real)
+    assert start_app(rpc, "NFC", "RPC 1234ABCD") == (0 if profile is MOMENTUM else 15)
+
+
+@each_profile
+def test_send_screen_is_on_the_air_while_the_key_is_held(real: FakeFlipper, profile: FirmwareProfile) -> None:
+    rpc = enter(real)
+    real.ui.transmitter = True
+    real.running_app = "Sub-GHz"
+
+    def event(key: int, type_: int) -> None:
+        rpc.one(flipper_pb2.Main(gui_send_input_event_request=gui_pb2.SendInputEventRequest(key=key, type=type_)))
+
+    event(gui_pb2.UP, gui_pb2.PRESS)
+    assert real.ui.transmitting is profile.custom_buttons
+    event(gui_pb2.UP, gui_pb2.RELEASE)
+    assert not real.ui.transmitting
+    real.ui.custom_btn_allowed = False  # a protocol without other buttons
+    before = real.ui.transmissions
+    event(gui_pb2.UP, gui_pb2.PRESS)
+    event(gui_pb2.UP, gui_pb2.RELEASE)
+    assert real.ui.transmissions == before
+    event(gui_pb2.OK, gui_pb2.PRESS)
+    assert real.ui.transmitting and real.ui.transmissions == before + 1
+    real.write(frame(flipper_pb2.Main(command_id=99, stop_session=flipper_pb2.StopSession())))
+    assert real.ui.transmitting  # the session only ends with the next byte
+    time.sleep(0.05)
+    real.write(b"\r")
+    read_until(real, PROMPT)
+    assert not real.ui.transmitting and real.ui.ongoing_input == 0
+
+
+@each_profile
+def test_subghz_rpc_scene(real: FakeFlipper, profile: FirmwareProfile) -> None:
+    rpc = enter(real)
+    press = flipper_pb2.Main(app_button_press_request=application_pb2.AppButtonPressRequest())
+    release = flipper_pb2.Main(app_button_release_request=application_pb2.AppButtonReleaseRequest())
+    once = flipper_pb2.Main(app_button_press_release_request=application_pb2.AppButtonPressReleaseRequest(index=0))
+    load = flipper_pb2.Main(app_load_file_request=application_pb2.AppLoadFileRequest(path="/ext/subghz/Garage.sub"))
+    # Infrared sends once and is done, on every firmware.
+    assert start_app(rpc, "Infrared", "RPC") == 0
+    assert rpc.one(once).command_status == 0
+    assert (real.app_transmissions, real.app_transmitting) == (1, False)
+    assert rpc.one(flipper_pb2.Main(app_exit_request=application_pb2.AppExitRequest())).command_status == 0
+    assert start_app(rpc, "Sub-GHz", "RPC") == 0
+    assert rpc.one(load).command_status == 0
+    if profile in (MOMENTUM, ROGUEMASTER):
+        rpc.send(once)  # the scene drops it: no reply, nothing sent
+        assert rpc.recv(0.2) is None or rpc.recv(0.2) is None
+        assert real.app_transmissions == 1
+    else:
+        assert rpc.one(once).command_status == 0
+        assert real.app_transmitting  # and it stays on
+        rpc.one(release)
+    assert rpc.one(press).command_status == 0 and real.app_transmitting
+    assert rpc.one(release).command_status == 0 and not real.app_transmitting
+    time.sleep(0.4)
+    crashed = profile in (MOMENTUM, ROGUEMASTER)
+    assert len(real.crashes) == len(real.reboots) == (1 if crashed else 0)
+    if crashed:
+        with pytest.raises(serial.SerialException):
+            real.read(1)
+
+
+ROLLING_KEY = (
+    b"Filetype: Flipper SubGhz Key File\nVersion: 1\nFrequency: 433920000\nProtocol: %s\nBit: 64\n"
+    b"Key: C1 23 45 67 89 AB FF FF\n"
+)
+
+
+@each_profile
+def test_tx_from_file_advances_a_rolling_code(real: FakeFlipper, profile: FirmwareProfile) -> None:
+    sync(real)
+    real.fs["/ext/subghz/k.sub"] = ROLLING_KEY % b"KeeLoq"
+    for _ in range(2):
+        assert "Protocol=KeeLoq" in cli(real, "subghz tx_from_file /ext/subghz/k.sub 5 0")
+    assert real.subghz_sent_keys == ["C123456789AB0000", "C123456789AB0001"]
+    assert b"\nKey: C1 23 45 67 89 AB 00 01\n" in (real.fs["/ext/subghz/k.sub"] or b"")
+    # Official firmware cannot send most of the others at all, so it does not touch them.
+    real.fs["/ext/subghz/n.sub"] = ROLLING_KEY % b"Nice FloR-S"
+    cli(real, "subghz tx_from_file /ext/subghz/n.sub 5 0")
+    changed = real.fs["/ext/subghz/n.sub"] != ROLLING_KEY % b"Nice FloR-S"
+    assert changed is (profile is not OFFICIAL)
+
+
+@each_profile
+def test_tx_from_file_with_a_quoted_path(real: FakeFlipper, profile: FirmwareProfile) -> None:
+    sync(real)
+    real.fs["/ext/subghz/My Gate.sub"] = real.fs["/ext/subghz/Garage.sub"]
+    out = cli(real, 'subghz tx_from_file "/ext/subghz/My Gate.sub" 3 0')
+    if profile is MOMENTUM:
+        assert "illegal option" in out and real.subghz_tx == []  # the path ends at the space, quote included
+    else:
+        assert real.subghz_tx == [("/ext/subghz/My Gate.sub", 3, 0)]
+
+
+@each_profile
+def test_profile_menu(real: FakeFlipper, profile: FirmwareProfile) -> None:
+    """Every item is within reach of the arrow keys, and OK opens the one the menu shows."""
+    ui, count = real.ui, len(profile.main_menu)
+
+    def tap(key: int) -> int:
+        for type_ in (0, 2, 1):
+            ui.input(key, type_)
+        return ui.menu_index
+
+    tap(4)
+    assert ui.screen == "menu" and ui.lines()[0] == f"> {profile.main_menu[0]}"
+    up, down, right, left = range(4)
+    if profile.menu_style == "list":
+        assert [tap(down) for _ in range(count)] == [*range(1, count), 0]
+        assert tap(up) == count - 1 and tap(right) == tap(left) == count - 1
+    elif profile.menu_style == "dsi":
+        assert [tap(right) for _ in range(count)] == [*range(1, count), 0]
+        assert tap(left) == count - 1 and tap(down) == tap(up) == count - 1
+    else:  # wii, 11 items: columns 0/1, 2/3 ... 8/9 and 10 alone
+        assert count == 11
+        assert [tap(right) for _ in range(6)] == [2, 4, 6, 8, 10, 0]
+        assert tap(down) == 1 and tap(right) == 3 and tap(up) == 2 and tap(left) == 0
+        assert tap(left) == 10 and tap(left) == 8 and tap(down) == 9 and tap(right) == 10

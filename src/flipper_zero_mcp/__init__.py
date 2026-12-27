@@ -8,7 +8,7 @@ exception hierarchy. The MCP server lives in
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from flipper_zero_mcp.errors import (  # noqa: E402
     ConfirmationRequired,

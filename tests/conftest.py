@@ -21,6 +21,9 @@ for _p in (os.path.join(_ROOT, "src"), _ROOT):
 
 from tests.fake_flipper import FakeFlipper  # noqa: E402
 
+#: For tests that give the server a Bluetooth address: on macOS it refuses every one of them.
+needs_bluetooth = pytest.mark.skipif(sys.platform == "darwin", reason="Bluetooth is not supported on macOS")
+
 
 @pytest.fixture
 def anyio_backend() -> str:

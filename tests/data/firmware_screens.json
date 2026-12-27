@@ -1,0 +1,694 @@
+[
+ {
+  "fork": "official",
+  "screen": "submenu",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-p;^F%E(-6o!A&$^#ZxC(|Q%0^}0zj*ct_VhlJsIy!m;kHF{=oJfzrV!~j+zBUpM0DgJ>^ZIvqZQlccRla*XFVLE!ZI!NYGC((r;C#IsD@ocGO5OApqq4Cod?`slkQ4+W&Mh7vSPQ&-nn^io`R3KQL@T8#m{)`4#G)}hec!ue?ul6diXs6Dg1M7Fu)(`ymUUgnT~`zxOTn@n?AWT=yBLeNt-mgrv^XBJGT-lyWu9fJldqkc8(E8^9F6rbe?VpWpSad@^M^^$lmEX%hGFOrt*4(!n7aN4!0Xl|",
+  "text": [
+   "Sub-GHz",
+   "Read",
+   "> Read RAW",
+   "Saved"
+  ]
+ },
+ {
+  "fork": "official",
+  "screen": "submenu without header, label cut",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-p;F%MHRX3^hWCmP<FN*aVi~$_%}fM110m(oq;CgP@f7#VMZ?9N_giwf$m6tsNpkP<roaARjy>SA-{bfU5F9hywO_$`N$$k^BrheJ`s@NKNt^aJgE|DMwJmYo;YJWf6$8c!`>C&c8)L3v<rFl~*i&gn|3$S{GZ$B{^BHnN~ITx)GI%8__t98x~k&jOC6KI|-~TNA501lT|zEN=bHn=ud3>{)`OsRx7grQA<lb8$5yy&L{0ZdUsuyX8#GL|E0IH((FH<AJz#v!|4|YgU<Bh0{rs(>$<MqM>~)5(_Q$*`FHc{%1;",
+  "text": [
+   "Write to initial card",
+   "> Unlock with user passwor...",
+   "Info",
+   "Emulate"
+  ]
+ },
+ {
+  "fork": "official",
+  "screen": "variable item list",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-oCq(Q$(?43#M@ra#^wVUom4^zzqs1pdNZF5po-NsdW450aymEP<1jmORWe!tjLr1OOpe2hIin=YS{x&JN-YTnP?5uetcZBAg}etE%c}J&G&@?|ntrzNbfQl6aHZ04U-@>w?HI$pmIz<6sFY%cGJ~$|SwAEMFkkQTDY&M&y}F`L82k!)M#lIng^$!mDU6H^FWghTXV99)uGvEO(9h_Z^|e9Cg<mk4<N1s`0?l91fq|I@<H;CPFDvK-o?>;dGAS9$@?$c^^V_%}@4nC{}`uHL(8)^1A!=a`J!su@(QLPiC^$sHbNwR+8<Sjr$kke?p<TVN~{`WA6M<-)g19X}I}6cpP{2OYz8+@KXJA{yf&7x_@eT^LYCE`lWc>K@k3<{%?-+=c5",
+  "text": [
+   "Modulation  <  AM650  >",
+   "> Hopping  <  OFF  >",
+   "Bin RAW  <  ON  >",
+   "Sound  <  OFF  >"
+  ]
+ },
+ {
+  "fork": "official",
+  "screen": "popup",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-rld(Fwya3`DPq9N9F%9wDP>l#JpLJW5CK2pyp#c!bJz4edvN3i(LsAs#w$LLlHM+R8OuR^(hOW_dw;BTCuh{xn<X8SE|l%DKZW2DCUoJ&Ci$Z)i&?t%#y;&d|~>R@DDWk>-1>gb;4(dPsLfdipyJL^NU~;tK7IIW?<NJcd2S)SM277UJd@e|^*))vztO",
+  "text": [
+   "Success!",
+   "Saved to SD card"
+  ]
+ },
+ {
+  "fork": "official",
+  "screen": "dialog",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-pN}F;c@Y5WF}Eago9WMT!jL2^35!y#Rk9PoUrdDXEw|gVF^L@Dp6}j4M5vv8^y<EWnO9os`6;Nr6|=?cVK5ZVYf4O8GO1kYbD}HCBX5g>D28N_FpN*~x_9_5E2uPnb+bSHl4ei9BkYpz0Jy_?%1_kD*6w2%R1_ovuwCt0zRG>Gdtlm&+;47mEjoXx+r|3t7}h)^X%To)tZzhWhU5ZRR=|1c0m6qY+3OxCFJETKF}UPtN`y16o`SSd%n^<F>Y&a)|G^>;*`JwV)!BBw5Qdgk%1}&q&c+IA*O7MzoV0YQHG{JW9$sTI)thB*Hw;KlH9B(3HK#pM9Yjo$s50s<JGr6e(GjrPSDbS7keC?;)GJ?e<Hfr2`(UAXBP_=ohN6_{R",
+  "text": [
+   "Delete file?",
+   "Really delete",
+   "IR_remote_1.ir",
+   "[Back]  [OK]  [Delete]"
+  ]
+ },
+ {
+  "fork": "official",
+  "screen": "text input",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-pO!O=`kG6vy98A_VbcCXJ;9G2#h&0+T=%UFHZLAq`lCmW~S-E^~k`TzZTaJb*_~=mApcLP|(G^Tt#v2!;AjGV`1F{>;al02CJM77)*7JJ?xPCSQmbiyHv23QJ}WW9f;0j0y_)zt)VUOi8z=l(N-|on32yF945FlM)X)^Z65Wm7v}0IjZSHpHc-L2mxo8T--4Kq~+;Ucq%as!*Gf)T^@%t8FCK|&N&{f$>gJ;(Q36W6}XfTiW?<O&d?J@k*CefaxukS%-}o?1)_weV{@F4F_&o*yOJ>^i`jO)`~flrT{(BUkFZ?ZcaB*`(39&+Q>hPK!rULEn#_D3p}pj@SBlE$AiB+c%so4f^M<sOq-P=oi0%miI3nG>R4Nst9AnHhje|qGHt+9Q9B0{Gl5CSLzVh2{0DM0PUePlNf?)ES_;u?7OTw#Wm6w&Y6&N*E!)4sEr0PaG2*lOkqZD~U+z%hbcr=PtGZy3F@KFf7t~S+stlRslgCWl^FXtNoj(n8",
+  "text": [
+   "Name the card",
+   "My_card",
+   "q w e r t y u i o p 0 1 2 3",
+   "a s d f g h j k l  4 5 6",
+   "z x c v b n m _  [save]  7 8 9"
+  ]
+ },
+ {
+  "fork": "official",
+  "screen": "byte input",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-pm7v2KGf5Ir}hP<4nSwPlMK-~+l<O{5Tsr5j_$d_hIVY+)lC{fsPCKBJ$Ik+D;ikt!5=cFrIgx<u_0)_Zq8Y<NBc6t3%X*b9+?C<J6-IF}Is6f&pct?zH)pTH2YKlSPHr^GrjZKnPbE4{xH<xoLY^$v%FS$%n)XD}18Suo3>;GE~u3G`@3P64rw&O`-y<mjL;Z2Jyj+qV)owipP3V}KA+DIQRGWHoU<`pu`5WjXwKejOr9Kb(DSjS%Tv%T&viUspt77^X*weG-zVxOy6O{`B5T-rf@pi<X&8CgaD^XpD>z=O!m#`K6)d1)fAtH;iE#C)r*j0nA@aH!bVx+N#l%?bHD)JOn|I(?6*uP$-&$9Cu16OZ`zd#ZRdnX6$A2#1`xICtJqxk}Woyd&bJvEjX2o2Hld5g0^JMYi&q#I)HwC15z4<0{",
+  "text": [
+   "Enter hex",
+   "[D]  AD  BE  EF",
+   "[0]  1 2 3 4 5 6 7",
+   "8 9 A B C D E F  save"
+  ]
+ },
+ {
+  "fork": "official",
+  "screen": "number input",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-muN_#>d;@Q2|80}y=>5O@GYKp`OUARr(CB*H*rzzD>R4i1ivjt-6v5Cmd_M8I4cfd*tZ{Ab|!!@$wvq9Vc2!J?vagCQZn<BtPPz5O4V!!IBpC?E&|0s>${03<+Dz>l!~-@kuy@AB5k0cjvlLE!^TLP0=aLIR9A0mf`_K&T)QeBkIf@uC9;IH1PZ+uPe%SzFrxX&{e<g`I^3BEiDO3S%;{u&^*g6AU9OJ1cqivvY88a&y1|J6vLph=|A&2=fP!`2cD^%MleB2=j&tC|Q7kg^P>J57O-Y$H+Kwr6*%yXXj7G%Erb@#=?~=4H+5#A>{%_Ml4JQMnVdR1I#Q~0Wd%TK`myo",
+  "text": [
+   "Number",
+   "1234",
+   "[0]  1 2 3 4",
+   "5 6 7 8 9  save"
+  ]
+ },
+ {
+  "fork": "official",
+  "screen": "main menu",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-p;_zfQw25XR3=lo%1!5oIV+3r7_(R16VfU?OJA029iSz>cTPeH0$SeF4NH<Pp3eWdhE21A?hi)&8WMF5hS6{v-ha=*0waB5u&YfYy4*0RF1_pSTT;k7=Cc@Aua!<NU2IoiZ+p;sj0+Z=sscrw}{f46&F&MQH_Bi^av(<?V;n3O(m*aBmn5Uj()B$rB+Gn*H@>>u4>7GPfOAyIkhJTdR$7QIn~ZGA5|`?<q3qzU<5f!@JTAxcZDm@$=)u9X<2uC=0HX0NLp9KtPfSnFc9xx%6i6yvmpy`Sae8Qe<hgaec;<q;1=E*e9;Z@cq5073V9O{Sv$I0(w-shrX_B0agf+!)|DXgw2k}IWdj>>LP!IEz)1X+0N>J1J|=;4g",
+  "text": [
+   "Sub-GHz",
+   "> 125 kHz RFID",
+   "NFC"
+  ]
+ },
+ {
+  "fork": "official",
+  "screen": "submenu",
+  "dark": false,
+  "orientation": 1,
+  "frame": "c-p;E?Fqs#5WTd~AZS|=L=oCdqANIobPS=AbcBxJZ-3MkGRjR*I)J3+QojahJuZ*Sdx1xi2R9hE+9W|R$0GvL<hOZMRq~~e?JpQ}NZ^~%6mZVNAOD9PtkR~TwvkdQvdwAl(AvmT1pB&9KeV+E?|;yP)%n$zq9`sN&%`RFwIa|2Z(8fa=<ojx!8ZxX)s$_obY1rce;)$&NkZuUU-U|Rj|X*<@`^bi0xdLB=BDfwgR-a4(CmaU@;?<5&LPW!Aj@E}T_&4Y(9Icyf;&nG>e+6!PUm#~36&buH~",
+  "text": [
+   "Sub-GHz",
+   "Read",
+   "> Read RAW",
+   "Saved"
+  ]
+ },
+ {
+  "fork": "official",
+  "screen": "dialog",
+  "dark": false,
+  "orientation": 1,
+  "frame": "c-pN}F;2rU6#Y>XY*k4d38a(-cL2mj$8PD+y-THzaEmY?nj3HgdV`J`(}8=C8)VE9$^36Sp`Jh@FSg(Ff6w2FWTjLk1yf3W>~`;J&-O+zL!xb4G7(@wx^12+rcHr6*`#UO$n(&UR4PAyF?Gyy>`BX}EKBOhgshMRAr3{4(B(LaA}!gZ?>b>ZL@_1EjQdpVgodQk^t@xJPYU=Qh5eu)5b2^3Kclc&9V+a(|ATV@kH}eK3m4NV1D<hUoHM;p#8i3zKeN00+YB-o35)G^39D{pL}zKeUZVFF1TR?X;Fb2;`FvQ+I~X0F%bsI-P7*QZ&4&ZP>UmzDpss1?*_UVzrV+&nsUGY0@aFQG<7*D^eM<>xnp{cY>jzFHUrK*4jbLJy;N}nb25S+9(f",
+  "text": [
+   "Delete file?",
+   "Really delete",
+   "IR_remote_1.ir",
+   "[Back]  [OK]  [Delete]"
+  ]
+ },
+ {
+  "fork": "official",
+  "screen": "all of the primary font",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-oax!EVz)5S{fdwOg62iz*bLt=%RRkU(tIL)|9Ix=n8!=qGUC1A6EYDQ+tyB#^jp;6^{8pRkTWLa0(X=IBE|z=s|p)uPO75>z2Bj3={icHh2@-x>gn!5==5;sa??BnT2i1yVx*z%C;Rae~wT3NzuR#&WH|bT@4^Nix+#M5IYPZvZf0-j>{wbIyFDzqSa`{OsK)aR5ttbz`a1B*JnZMf%G`1tG#vh|_%pLV!}Bd=8<GbclLd1E~1vqXq<ORWE@*H><VxV12c_h#aaAcU?9;epofDA;fQXtC3YwkQAo@oKQe;S|s3|U3BVD)W0_uKD}Oew-0GqeW=P5s;WtQ%aJdH{~251k4ih+v{l%p-LoNfQB+kp(23(ZjVyPLvxMaX&Vc9Uy^D5b8Ty6JnT(NTgCl}FyWif5TZic2F~{Xz567cHZ`-7-w=>AM6HXe&;NUor=k{Vz-N|z5NF0-KhiB%-`C7ZT>nhSZiXv=yEv|92P-`|*$5DnVQlZ3N2$xg)Sm~Fx)or-9-dH0;t?6_F_6poE4)HaZ?8Z{YUCBUg${D$-@K3m%4$9mJ@%7?h(I@l3R|W*S6Z?KVS#<=Q{M;)GTo14oWuT}asVMjMUj?ITL115$6T;;sWmVA?BB?9_n`1yb|KMqG?qGnFp6$Hz^YOfA0|7clreQL|+?H`YG(Efu_TtA!7j?$zNsGs%zmi!IDXC6lS+D%M2HoZC&c;K1pM`pbj0`o}sL)1N$8M}$Xtis#b_?W}vL8Zg^BI2MqJM=S$u*=`eF4Im5f1!s{03+n^`!",
+  "text": [
+   "!\"#$%&'()*+,-./01234567",
+   "89:;<=>?@ABCDEFGHIJ",
+   "KLMNOPQRSTUVWXY",
+   "Z[\\]^_`abcdefghijklmnop",
+   "qrstuvwxyz{|}~"
+  ]
+ },
+ {
+  "fork": "official",
+  "screen": "all of the secondary font",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-rNXF>c#H5Jf*%YiWhp;fPQY6@p9%K_IXaQn;}pZb2X^Qsf9efD0EX1%*)vq*c_Va|HMp0o29E&=FX=Fo^si=@`frGQ0cvI5WGm7!ugm133qBfA9ofBc}p`xsMTRKpCjlzt-ey(*6;Av!4#^$&U$&`=^bs5O5rY9Oy@BbPVZR(;qsVM9~ZPlEF||UqYCm7Z?~58iRO5pg|zcnt&&T!)Oo!r;rf|PNL`p-6MNy(H{&3&k;ruj|WEG;Hm!AcDud82kH{<fjh`7!%Pj?OkmB9dsbh5+}{5BIl%*uctBO}S+3XX3>9@*d)BBJHR|7fLM0*<D)>ClSA3ggjFWRz*73?!TfbyWN*tJdK)Lz8x%|r;@+CEfNGZZBX5*Tjy;iR0+~<DYs>tT!9QV#a;=1#2?jAnoTU$#h*Y20ir%~$xK@S~U*p4zkZpT{tEbk#O1x#U!4!z&F)K3nydt{v;2i@irZFON0vc6hiEbE7D6{}VgE4{;Sn|*B~<LPv$l46`B$4D*4yWI+@F&9{XtxMf-iWCbvYM%=8$EZ|DmHO~HiC|KLNgOX!Cbj7E%(*j6Zf;h1n<Q^w&pkfFpEuXxk0o&|_)qN*@!f}q",
+  "text": [
+   "!\"#$%&'()*+,-./01234567",
+   "89:;<=>?@ABCDEFGHIJKLM",
+   "NOPQRSTUVWXYZ[\\]^_`ab",
+   "cdefghijklmnopqrstuvwxyz{|}"
+  ]
+ },
+ {
+  "fork": "official",
+  "screen": "all of the secondary font",
+  "dark": false,
+  "orientation": 2,
+  "frame": "c-obd&ubGw6vrpyD(j_8V)h_Lm>qYM*;Ocdv4v7%T(KKL$a?c&LHq~OieA?xhh`8-OD<}J5)4X?{sE;e5*7~@d-jln2k~OtQ}N`R852<22EXi&&pc+{oB6(7gvO$@jQ-Llr9(=o#2AgAF*-^u)RH1<b{TZ^wBr;s77atu=WOdit@Z+F@9Yo%@&P`OQSSLyd@q%_!|*m^+dxwolvLOhFd<)~DB9I!tDxEcs9v_Mb5@q9^OqjIqkGOJpi|%SmKzv1RejFCbKjG=FU0=(S`%ov(ny}gaXbVz$?E;x+$zc-gz@zX%RNNsc(?vhCYR3#L8AhT(M({RKOM}dcs4asqG(AZuZ38WSm<^cV+9Pjkr*bS^D=6hv(-DJLqBb|+m8vXjN|9`V1pAkPz;-A!uPi&-u-f;5-cpLFe#Nwy8Z^GbCj+t|2d!LJk_q;0{fZHG4QxI(Aa@ibfCWFI8Fe!HKBa`vESJ0zD?yuJFMtmV+H;Fc|+=L;c?L&8EuMB{a2!?`y4KW)ep+T%p2ErFY0`C=zpkj+Ai{+baPSzqF=ScD5DvJsp_P4A?holE^%2TNg|ddCWHPO3?vF6qKMfNv08kn(>)168hgE$J!hi-zVE|-M*ocFM{kS`!!#w%F(xnln@XuUOi6iV=GiEjZM)u8&(#BP-??x?<=;Roiwg",
+  "text": [
+   "!\"#$%&'()*+,",
+   "-./0123456",
+   "789:;<=>?@A",
+   "BCDEFGHIJK",
+   "LMNOPQRST",
+   "UVWXYZ[\\]",
+   "^_`abcdefghij",
+   "klmnopqrstuv",
+   "wxyz{|}~"
+  ]
+ },
+ {
+  "fork": "official",
+  "screen": "all of the keyboard font",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-oaxyNcUD6g@MNC5P<BvlE9nU|1nin8k(46v0yAI=D>f57=S}Da}R^OBP%if5GB1pAfcCmtWXwG5G?ODT2wl*Op0<X78Y*JNGriIRgMSKWw>B)?6ryZ6R0}HIc5SX=RZR6N!}Ul7uGzXXRXaWlmXZtNO)$oQ96}`smr13(tJ+Pw*x>eR+aY|Ek+>(><r>yB;e|Y%HwpSqpr8r_JI5g8?ufM26*kf7XL@=gz?mxIx!>e~PHnKR?dIhvjnl2@B#CNBr_HaJgQuFEQL~HVft-9$J7KO)HGVfNDB&2<?V9T~t55-=i6);|4qJT~t*y#g4epNQIsE-b#G^89V3P?s&d)4euw`pdrJKf88Z@!U)-Ju=Qtdi)OW2&9P;7>(7bFVM3!5u1N9~|0TbyD2wb6ac(usSn<0n6wUvUEu8)gLj>VX7$AnRA>!!`BQbL^ZWV(t)U4<ogi-ih{PGr7<E3Wy6JWlP`CDsjjOc4=BJBq`XQ@co)k94*I9{OmBH|ey&9@@94-eDSPmrf+Iut*BtC(YWad9zbLr%3tqif_;{ymUR_&Un!n!S1V#B-D6go&LnI|-#`sMB_etqGsPv*Y7RX0zFflKgSPCCGeMqs~MbE_YYlwLA-*EJ_}Y%uqGWqa5k7#NkP1j3Mu>+dBHmMg!^|cAZWq&`P7MOFB>?13caS0;#&2BL",
+  "text": [
+   "!\"#$%&'()*+,-./01234",
+   "56789:;<=>?@ABCDEFGH",
+   "IJKLMNOPQRSTUVWXYZ[\\",
+   "]^_`abcdefghijklmnop",
+   "qrstuvwxyz{|}~"
+  ]
+ },
+ {
+  "fork": "official",
+  "screen": "all of the big font",
+  "dark": false,
+  "orientation": 3,
+  "frame": "c-rlfF>b>!3`MC5uoqTbJqS5N#ts2=l^mf52w-nrisVWLJaiG7D>!?Gj2;ZQByGiQ+QHuY0Sm+zMG}t&Sg5|QCv{z2vvIre*Lh_5j$;^at0`Lz3DCd1wxiAIes{RW_w;0;xN1f8VA|Xvk+esb+vJ+&!(oh?O{b<IvbIsNA$P22qT_LXvP8yMn`MYavEA<XG7kW5Hki&N#5ja7L=-QS7a`J?0bm$F4xA)|!z%TC!YJ&F`3+N-!C^7emG<M}{;098zY;Y9eZsAw!gSvZ4zv40D(QSa-+v1_@gQ0we!i{X|CBpl_#dF*k$h4Jb2#%iYOB#6cD%q#8Q@<4Uz;zCZU",
+  "text": [
+   "0123",
+   "45+6",
+   "7*8-",
+   "9:0.",
+   "1/2,"
+  ]
+ },
+ {
+  "fork": "mntm",
+  "screen": "submenu",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-p;^F%E(-6o!A&$^#ZxC(|Q%0^}0zj*ct_VhlJsIy!m;kHF{=oJfzrV!~j+zBUpM0DgJ>^ZIvqZQlccRla*XFVLE!ZI!NYGC((r;C#IsD@ocGO5OApqq4Cod?`slkQ4+W&Mh7vSPQ&-nn^io`R3KQL@T8#m{)`4#G)}hec!ue?ul6diXs6Dg1M7Fu)(`ymUUgnT~`zxOTn@n?AWT=yBLeNt-mgrv^XBJGT-lyWu9fJldqkc8(E8^9F6rbe?VpWpSad@^M^^$lmEX%hGFOrt*4(!n7aN4!0Xl|",
+  "text": [
+   "Sub-GHz",
+   "Read",
+   "> Read RAW",
+   "Saved"
+  ]
+ },
+ {
+  "fork": "mntm",
+  "screen": "submenu without header, label cut",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-p;F%MHRX3^hWCmP<FN*aVi~$_%}fM110m(oq;CgP@f7#VMZ?9N_giwf$m6tsNpkP<roaARjy>SA-{bfU5F9hywO_$`N$$k^BrheJ`s@NKNt^aJgE|DMwJmYo;YJWf6$8c!`>C&c8)L3v<rFl~*i&gn|3$S{GZ$B{^BHnN~ITx)GI%8__t98x~k&jOC6KI|-~TNA501lT|zEN=bHn=ud3>{)`OsRx7grQA<lb8$5yy&L{0ZdUsuyX8#GL|E0IH((FH<AJz#v!|4|YgU<Bh0{rs(>$<MqM>~)5(_Q$*`FHc{%1;",
+  "text": [
+   "Write to initial card",
+   "> Unlock with user passwor...",
+   "Info",
+   "Emulate"
+  ]
+ },
+ {
+  "fork": "mntm",
+  "screen": "variable item list",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-oayQF4PI5M8XT*dK0?c#?!mbn@5s2>!*HOq8Q=l8h&DI7r5JmtCQm`eB~%0MWNDZv`L(>%iFn;2aPIz|ldxfjhy0=RFr6ScS91W79Na(xa7y;Jt5X?nipWW{D3O4S*u9w62H@lMG<e9xv9QiZUuGrA*eV>-r5!9cABZWJFo09REHOcHH}(`a+*P2yaDylgVM4ro+5Lo`eNAmb=IJ$AQpdjCSbG=WeixTD-7zr_=Ya8U6JlGgKoHR33x{mus9K0p_2X&mlzD{9-RJ#Y&L25nKigQE-p%XaDzKd+|T|WEOjkdU@4iCE2doxGj(}U{soGMiqaH=E48`p;juKnoIw|(@6PC^2m+wzx-4DGUlJFe<^tLboiXVB#(y(!fW~e0(?#9qW",
+  "text": [
+   "Modulation  <  AM650  >",
+   "> Hopping  <  OFF  >",
+   "Bin RAW  <  ON  >",
+   "Sound  <  OFF  >"
+  ]
+ },
+ {
+  "fork": "mntm",
+  "screen": "popup",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-rld(Fwya3`DPq9N9F%9wDP>l#JpLJW5CK2pyp#c!bJz4edvN3i(LsAs#w$LLlHM+R8OuR^(hOW_dw;BTCuh{xn<X8SE|l%DKZW2DCUoJ&Ci$Z)i&?t%#y;&d|~>R@DDWk>-1>gb;4(dPsLfdipyJL^NU~;tK7IIW?<NJcd2S)SM277UJd@e|^*))vztO",
+  "text": [
+   "Success!",
+   "Saved to SD card"
+  ]
+ },
+ {
+  "fork": "mntm",
+  "screen": "dialog",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-pN}F;c@Y5WF}Eago9WMT!jL2^35!y#Rk9PoUrdDXEw|gVF^L@Dp6}j4M5vv8^y<EWnO9os`6;Nr6|=?cVK5ZVYf4O8GO1kYbD}HCBX5g>D28N_FpN*~x_9_5E2uPnb+bSHl4ei9BkYpz0Jy_?%1_kD*6w2%R1_ovuwCt0zRG>Gdtlm&+;47mEjoXx+r|3t7}h)^X%To)tZzhWhU5ZRR=|1c0m6qY+3OxCFJETKF}UPtN`y16o`SSd%n^<F>Y&a)|G^>;*`JwV)!BBw5Qdgk%1}&q&c+IA*O7MzoV0YQHG{JW9$sTI)thB*Hw;KlH9B(3HK#pM9Yjo$s50s<JGr6e(GjrPSDbS7keC?;)GJ?e<Hfr2`(UAXBP_=ohN6_{R",
+  "text": [
+   "Delete file?",
+   "Really delete",
+   "IR_remote_1.ir",
+   "[Back]  [OK]  [Delete]"
+  ]
+ },
+ {
+  "fork": "mntm",
+  "screen": "text input",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-pN}Jx;?g6n=4CFaZ=(Wne&1m^yL-l86o&djJNG5Tq6=fk>$`bj$%57#MO5Bo4q4D!~CN(V-v|c<<RM6p4v`j{Uy(XFJaipj5h9LNXf7V5ZarKS+w=5CBxE(EF`pOlKZQq=f%ttaYvlX8jAfe$vaw7~m5iaD)_20K0d0*U%)u&cT6C%Mlz2K_q|_mJd9<CNqRYWIUK<R!U1`_EK5Q{3bHHmvS*Hn`gD#?aKD}%fzIHcUV<Q1;7Lc6W4XuiFgixV{VF3ELyGBp4Fwt9_6Vj!lVZk0ncx2nINtAv}Ur6Hcr!x#wM7qif2Ufq9|f(v8|;(Tv1s#2HO$)kzMcRVrBC%9xxl0MwZV0+1vgc4sCVXi9bSe-uk}(LS%+y%>9>la@z|qAds{Zj0yuG#0>>kIt+)7jbCWy$s|c$r`>LM+MV);^BEms7)1}98AZ|HCkevi=r}%!LwW<X;jU3NRbAATt?3#{XGN{hd7dpTJq#7r;{m2=o48qe-n&fu7Z(XF{j}ffU8VfEup{^-HygI>HT-`}{Q?M5m)`",
+  "text": [
+   "Name the card",
+   "My_card",
+   "q w e r t y u i o p  0 1 2 3",
+   "a s d f g h j k l  4 5 6",
+   "z x c v b n m _  [save]  7 8 9"
+  ]
+ },
+ {
+  "fork": "mntm",
+  "screen": "byte input",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-pm-ziz@X5XR4q(~L3dpKOo;9-v!QkYc1P-8?e#1XUQ>Kw>Cc`WP$~57CEU%+R@FOhxL{cFu_)OsM@7>%Oy{*!lSkQ1ttK3VX&fU<HFrh^fv1pwN9L-*Uc%e-cqz@-fGUk1^VgaWnLnTG;i&B!?2p(m5OsUimW^3|!(tHi;)06qM3jlTeIyND468>_U~0C!tMz76kW7L2##a8?X*zs&$l@b|!W(t)dyYTz<2aLdx#f%X?SKLh}gsH5$g!skN!K3trDigb-<ERh<ZAs=l5k?LW@x>f>`&%YZfNMbYSKI2=V$Pi2&P6uHuC*V-#}5{@kx*K=FFPGbSQbHsf`?&drJ*qH-1dW_>3w^kKF#i*H(tCe1{7we-gic^b{<ZbgzX6yAgnJ<@fGTUq(h&;IkZA-A>Ejcsc*plY8V`(@o8Ct(HC4`{",
+  "text": [
+   "Enter hex",
+   "[D]  AD  BE  EF",
+   "[0]  1 2 3 4 5 6 7",
+   "8 9 A B C D E F  save"
+  ]
+ },
+ {
+  "fork": "mntm",
+  "screen": "number input",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-muN_#>d;@Q2|80}y=>5O@GYKp`OUARr(CB*H*rz{t?x;OOAs=;#QhKnTPJiGaB@0}U`2{0Cx=KMWi#E-DfX9V{v;Hy9EEJpMS)*yI0U41NJ15EKvu0RaIp0T!S!;D_1&=ifiMcX{jN{{8y{<S8h8fJrC_2uw(TF(<&74Gstuq<|kREk~ZTzyZq-n1sB&y^WQ%wT->KJdnr2!p_11kziqCg)x~}SXh{$35JoCos|sxfx#>&jLrW*Fh@j0<O$T7K;{Fe{VYdRWFX8NDxhQm1{N+ZE<Z@K`XA%Om7a`+ot-}!D;pat84FjgG-UjTk_#9au`n4J2`L~BFtcC*;NS!R^95*-",
+  "text": [
+   "Number",
+   "1234",
+   "[0]  1 2 3 4",
+   "5 6 7 8 9  save"
+  ]
+ },
+ {
+  "fork": "mntm",
+  "screen": "submenu",
+  "dark": true,
+  "orientation": 0,
+  "frame": "c-p;^F%E(-6ow%VBrY7GVe$x$9Kj<vIyyQEAqL{Y=;-bx&=YushRM|hc-Y3@zBUpM0DgJ>^ZIvqZQlccdwyCjwh)3N2&9OyH$a4sZns$(tEz$kQm(}rqjIsTd!<N2lhOnt&Mj{~uoigr^ipcn^5HymiI7spFs}y7o<(4KJkN8<^Q~VUsA)8)>z+>jzy&j(siP>m`F@)EEGbJp*f*<Y?_w-ww*EC?$}~F^Nq#(LNnRACldoNx8(E7Z8I9{Oe?V;dU%A$E^M^?glmEX%wQbuEt*4(!n7aN4ysRb*",
+  "text": [
+   "Sub-GHz",
+   "Read",
+   "> Read RAW",
+   "Saved"
+  ]
+ },
+ {
+  "fork": "mntm",
+  "screen": "variable item list",
+  "dark": true,
+  "orientation": 0,
+  "frame": "c-oayQF4PI5UrDgFrLK8NjM6c$&C5)2yOo|y#&cgOm4tW#n#GpmtCQm`eB~%0MWNDZv`MIYrt3qU<?o`z|lawfji28<~<W1ScS2~Rp0kj(xa6HrM2#9t}A-PW{D3O9Y7!+y&s7jlMLX}9xv7q<|!(L5M0(9hT#h)A7wuWWW+Rw9Di33?%bP(`a<tK2yaERm&vs(%WH8*E`<eqmfOYnmzvOFjIM4^r?$3<I=ry8=ksg58O`A+GgKoHRIY^u$3vW70E(A_&p}1k^kOeB#Y&L25nKigQ8171Xa8?+H}OCE<Q98f`1$r?CE4!TxGj(}V2qw?Cd_|}=E48`p;juKno0k`(@6PC^2ojLzx-4DDdwN6e<^tPboiXVB#(y(!fW~e0s&bRi~",
+  "text": [
+   "Modulation  <  AM650  >",
+   "> Hopping  <  OFF  >",
+   "Bin RAW  <  ON  >",
+   "Sound  <  OFF  >"
+  ]
+ },
+ {
+  "fork": "mntm",
+  "screen": "dialog",
+  "dark": true,
+  "orientation": 0,
+  "frame": "c-pN}F;c@Y5L9eHo-jnVXEHAD8I*p4A3))fXJn`-^8gB-kS~}QsLD`4#>1pYLE$2WLlWmWos`6;Nr6|=?cVK5Zj5*tQr0U4m_iOIHCB{TmTrVtD*0X~$;rg(@%~w3PuOgBKl=mji5hC0pz0Jy_?%4KZm~y92%R1$ovuwCt0xq@_4g+(=kql#7mGJ6Xnp1R6Is+3)^XGnjTJq?NB`sHVdXkiRS2`$s}VpOxm3QJTGT$3Th9I;2U=VWSd%n^<F>Y&a)|G^>;));sivZ{ESst`v}69k&q%>sIA*QTMzoV0YQL!eJW9$sLI_VPAc8oK@5CsIz?7kYt6?M<o$s5043Z=XBq<e!p%UO-2VpyD?*W^m@%To7r2!1AAX7<?=oixG184",
+  "text": [
+   "Delete file?",
+   "Really delete",
+   "IR_remote_1.ir",
+   "[Back]  [OK]  [Delete]"
+  ]
+ },
+ {
+  "fork": "mntm",
+  "screen": "submenu",
+  "dark": true,
+  "orientation": 1,
+  "frame": "c-p;E?Fqs#5N&V(=>#`QR<J+(?Fb#ggccm5I6+s?Nz#HSg4k9;qG@yHQojahJuZ*Sdx1xihjSdard0*V^BfRp^4lzqWA)O<_Se=rB=Bu%>Wne%kN<=XR%IAcvqnnUuyDO~$XMekf^8I)ADXd=_uq)YYW3<QP1D5VidZRykOYF@O$)IZ{r$fo_$HxR@a42uf*|;VzYl@^B%yWxuY0AQ)q^@IwSWu(kQQ*IGQR8;4yvbs)9i#X@_*M4W3VW?t|;)bKUarZ)6Ffm+BiyU>f7#gEU$F_3Fv(%_W",
+  "text": [
+   "Sub-GHz",
+   "Read",
+   "> Read RAW",
+   "Saved"
+  ]
+ },
+ {
+  "fork": "mntm",
+  "screen": "dialog",
+  "dark": true,
+  "orientation": 1,
+  "frame": "c-pN}F;2rU6t$EkV{Q=c!O)BudxLTWZjd4datjzMbz$$2Y#qy10Yl9~BY_krQDu`<{rqn`p`Jh@FSg(Ff6w2FWX4#;g<_0dEf&{ouI5H4L&EocG7(@w+7BKgrA>i59u!3p@bl1+WGtOtC^k(~>`BXG9LLmA2_7K{Le+>KjmuSC*IKG$-}R`3s4Gg4S@o&P2@Of7>3PRSpA_&r68k|yAksx6enw)mI+WOR|A&+Uo{;m>7QPM#1u~bQq*QvLh^fl{fA%lWuQ}u}5;n`_8Zs|4!n3qmt<k$_+dC|Ia7%mbTy8fz4@Sqy<&$HboFrn*n`bkC?0y$cAPi~f*_UVzrV+^mDIDwe=I!%c;%jd4eRB>)QGRgI=?6}wj`MCXjZk7=;^q(d1`?HZT>",
+  "text": [
+   "Delete file?",
+   "Really delete",
+   "IR_remote_1.ir",
+   "[Back]  [OK]  [Delete]"
+  ]
+ },
+ {
+  "fork": "unl",
+  "screen": "submenu",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-p;^F%E(-6o!A&$^#ZxC(|Q%0^}0zj*ct_VhlJsIy!m;kHF{=oJfzrV!~j+zBUpM0DgJ>^ZIvqZQlccRla*XFVLE!ZI!NYGC((r;C#IsD@ocGO5OApqq4Cod?`slkQ4+W&Mh7vSPQ&-nn^io`R3KQL@T8#m{)`4#G)}hec!ue?ul6diXs6Dg1M7Fu)(`ymUUgnT~`zxOTn@n?AWT=yBLeNt-mgrv^XBJGT-lyWu9fJldqkc8(E8^9F6rbe?VpWpSad@^M^^$lmEX%hGFOrt*4(!n7aN4!0Xl|",
+  "text": [
+   "Sub-GHz",
+   "Read",
+   "> Read RAW",
+   "Saved"
+  ]
+ },
+ {
+  "fork": "unl",
+  "screen": "submenu without header, label cut",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-p;F%MHRX3^hWCmP<FN*aVi~$_%}fM110m(oq;CgP@f7#VMZ?9N_giwf$m6tsNpkP<roaARjy>SA-{bfU5F9hywO_$`N$$k^BrheJ`s@NKNt^aJgE|DMwJmYo;YJWf6$8c!`>C&c8)L3v<rFl~*i&gn|3$S{GZ$B{^BHnN~ITx)GI%8__t98x~k&jOC6KI|-~TNA501lT|zEN=bHn=ud3>{)`OsRx7grQA<lb8$5yy&L{0ZdUsuyX8#GL|E0IH((FH<AJz#v!|4|YgU<Bh0{rs(>$<MqM>~)5(_Q$*`FHc{%1;",
+  "text": [
+   "Write to initial card",
+   "> Unlock with user passwor...",
+   "Info",
+   "Emulate"
+  ]
+ },
+ {
+  "fork": "unl",
+  "screen": "variable item list",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-oayQF4PI5M8XT*dK0?c#?!mbn@5s2>!*HOq8Q=l8h&DI7r5JmtCQm`eB~%0MWNDZv`L(>%iFn;2aPIz|ldxfjhy0=RFr6ScS91W79Na(xa7y;Jt5X?nipWW{D3O4S*u9w62H@lMG<e9xv9QiZUuGrA*eV>-r5!9cABZWJFo09REHOcHH}(`a+*P2yaDylgVM4ro+5Lo`eNAmb=IJ$AQpdjCSbG=WeixTD-7zr_=Ya8U6JlGgKoHR33x{mus9K0p_2X&mlzD{9-RJ#Y&L25nKigQE-p%XaDzKd+|T|WEOjkdU@4iCE2doxGj(}U{soGMiqaH=E48`p;juKnoIw|(@6PC^2m+wzx-4DGUlJFe<^tLboiXVB#(y(!fW~e0(?#9qW",
+  "text": [
+   "Modulation  <  AM650  >",
+   "> Hopping  <  OFF  >",
+   "Bin RAW  <  ON  >",
+   "Sound  <  OFF  >"
+  ]
+ },
+ {
+  "fork": "unl",
+  "screen": "popup",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-rld(Fwya3`DPq9N9F%9wDP>l#JpLJW5CK2pyp#c!bJz4edvN3i(LsAs#w$LLlHM+R8OuR^(hOW_dw;BTCuh{xn<X8SE|l%DKZW2DCUoJ&Ci$Z)i&?t%#y;&d|~>R@DDWk>-1>gb;4(dPsLfdipyJL^NU~;tK7IIW?<NJcd2S)SM277UJd@e|^*))vztO",
+  "text": [
+   "Success!",
+   "Saved to SD card"
+  ]
+ },
+ {
+  "fork": "unl",
+  "screen": "dialog",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-pN}F;c@Y5WF}Eago9WMT!jL2^35!y#Rk9PoUrdDXEw|gVF^L@Dp6}j4M5vv8^y<EWnO9os`6;Nr6|=?cVK5ZVYf4O8GO1kYbD}HCBX5g>D28N_FpN*~x_9_5E2uPnb+bSHl4ei9BkYpz0Jy_?%1_kD*6w2%R1_ovuwCt0zRG>Gdtlm&+;47mEjoXx+r|3t7}h)^X%To)tZzhWhU5ZRR=|1c0m6qY+3OxCFJETKF}UPtN`y16o`SSd%n^<F>Y&a)|G^>;*`JwV)!BBw5Qdgk%1}&q&c+IA*O7MzoV0YQHG{JW9$sTI)thB*Hw;KlH9B(3HK#pM9Yjo$s50s<JGr6e(GjrPSDbS7keC?;)GJ?e<Hfr2`(UAXBP_=ohN6_{R",
+  "text": [
+   "Delete file?",
+   "Really delete",
+   "IR_remote_1.ir",
+   "[Back]  [OK]  [Delete]"
+  ]
+ },
+ {
+  "fork": "unl",
+  "screen": "text input",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-pO!O=`kG6vy98A_VbcCQV8UV#E{l1SWwjy37$gLK?6NEsYBoE^~k`TzZTaJV1}2&;vy2B9xGJ=8dUT5DN95Wac;T{h5z90VoaDD<PWCbI1)N6E8%|<qZHBr6ID1vG9aHMhPYSUu(uvCZ*a_O4%Dbzt#X>04||AB`$OqiznzwL8srhWHW#Pr4n37;QSJcYx<wGI-LqmC1ybo%n)X)<B%dv?4iXu$FsGWcqFuJ+rE_GP(mnfl(acRPZ)--GBd-$6n8L#^Ry%+6|^mr<AjVkOqtk~h#?uwG@I2AkV)u?xzl}w70RAldKE!Wp)O6PK2!+{Z<s35i+zOl<IjF2Dx$;iw(v0bY+2SjQZ7i%L<kVo69RBVs(Y!`YFahMn67IFhjMMU+boK*>@JRX@eW_{?KS|O=liednfksz{Z0JZzQB_3x?bm1B~1xhgEep&rz)wukuCyp6nH2}Zj#)O9+Js;9LZ*qOh%)}B*E+IP_@UVxvx5C;{4)rz5y8LdsY",
+  "text": [
+   "Name the card",
+   "My_card",
+   "q w e r t y u i o p 0 1 2 3",
+   "a s d f g h j k l  4 5 6",
+   "z x c v b n m _  [save]  7 8 9"
+  ]
+ },
+ {
+  "fork": "unl",
+  "screen": "byte input",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-pm7v2KGf5Ir}hP<4nSwPlMK-~+l<O{5Tsr5j_$d_hIVY+)lC{fsPCKBJ$Ik+D;ikt!5=cFrIgx<u_0)_Zq8Y<NBc6t3%X*b9+?C<J6-IF}Is6f&pct?zH)pTH2YKlSPHr^GrjZKnPbE4{xH<xoLY^$v%FS$%n)XD}18Suo3>;GE~u3G`@3P64rw&O`-y<mjL;Z2Jyj+qV)owipP3V}KA+DIQRGWHoU<`pu`5WjXwKejOr9Kb(DSjS%Tv%T&viUspt77^X*weG-zVxOy6O{`B5T-rf@pi<X&8CgaD^XpD>z=O!m#`K6)d1)fAtH;iE#C)r*j0nA@aH!bVx+N#l%?bHD)JOn|I(?6*uP$-&$9Cu16OZ`zd#ZRdnX6$A2#1`xICtJqxk}Woyd&bJvEjX2o2Hld5g0^JMYi&q#I)HwC15z4<0{",
+  "text": [
+   "Enter hex",
+   "[D]  AD  BE  EF",
+   "[0]  1 2 3 4 5 6 7",
+   "8 9 A B C D E F  save"
+  ]
+ },
+ {
+  "fork": "unl",
+  "screen": "number input",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-muN_#>d;@Q2|80}y=>5O@GYKp`OUARr(CB*H*rz{t?x;OOAs=;#QhKnTPJiGaB@0}U`2{0Cx=KMWi#E-DfX9V{v;Hy9EEJpMS)*yI0U41NJ15EKvu0RaIp0T!S!;D_1&@83VUcX{jNfHaV&pzr}Ep&%eIApypm0An^dAXJbDK5%rLc+mj^98hEI?d@%>tgUT;G?2%_!p_11kziqCg)x~}SXh{$35JoCos~TM**Q2kxjEo~9WF6PL`38Xg!u!=d;qnd<%o(5gn2^+lq|r&!o|hq2Wj^HV`QAT(vz{Uv-2loWn*I{W8un`hK!8=ka7VdBNiqDBOwLE0cIAg02rVE5(#JW",
+  "text": [
+   "Number",
+   "1234",
+   "[0]  1 2 3 4",
+   "5 6 7 8 9  save"
+  ]
+ },
+ {
+  "fork": "unl",
+  "screen": "submenu",
+  "dark": false,
+  "orientation": 1,
+  "frame": "c-p;E?Fqs#5WTd~AZS|=L=oCdqANIobPS=AbcBxJZ-3MkGRjR*I)J3+QojahJuZ*Sdx1xi2R9hE+9W|R$0GvL<hOZMRq~~e?JpQ}NZ^~%6mZVNAOD9PtkR~TwvkdQvdwAl(AvmT1pB&9KeV+E?|;yP)%n$zq9`sN&%`RFwIa|2Z(8fa=<ojx!8ZxX)s$_obY1rce;)$&NkZuUU-U|Rj|X*<@`^bi0xdLB=BDfwgR-a4(CmaU@;?<5&LPW!Aj@E}T_&4Y(9Icyf;&nG>e+6!PUm#~36&buH~",
+  "text": [
+   "Sub-GHz",
+   "Read",
+   "> Read RAW",
+   "Saved"
+  ]
+ },
+ {
+  "fork": "unl",
+  "screen": "dialog",
+  "dark": false,
+  "orientation": 1,
+  "frame": "c-pN}F;2rU6#Y>XY*k4d38a(-cL2mj$8PD+y-THzaEmY?nj3HgdV`J`(}8=C8)VE9$^36Sp`Jh@FSg(Ff6w2FWTjLk1yf3W>~`;J&-O+zL!xb4G7(@wx^12+rcHr6*`#UO$n(&UR4PAyF?Gyy>`BX}EKBOhgshMRAr3{4(B(LaA}!gZ?>b>ZL@_1EjQdpVgodQk^t@xJPYU=Qh5eu)5b2^3Kclc&9V+a(|ATV@kH}eK3m4NV1D<hUoHM;p#8i3zKeN00+YB-o35)G^39D{pL}zKeUZVFF1TR?X;Fb2;`FvQ+I~X0F%bsI-P7*QZ&4&ZP>UmzDpss1?*_UVzrV+&nsUGY0@aFQG<7*D^eM<>xnp{cY>jzFHUrK*4jbLJy;N}nb25S+9(f",
+  "text": [
+   "Delete file?",
+   "Really delete",
+   "IR_remote_1.ir",
+   "[Back]  [OK]  [Delete]"
+  ]
+ },
+ {
+  "fork": "unl",
+  "screen": "all of the small font",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-rkzOK#gR5PhU6i*bcgQH4S&42uSYA_xLBi!8EGU<y{;E_;L?Bnw)R5<7t5E9fXpTp-u*Q93mG3D664(IICrZ{FjO0|LPQ;Com{%Nl3!4c5@M_{lm=K|2bD2*UW=JmI{?&<Ud{(|zw75#0B^hU<H3qN!&3-n=?@L-$y6{?LRRLD+H5Fa+<oz~L2kUQ?*&7Vc)=VOf1%GWTWC;Hj!AxW&StsYvGrVh7YOHN-IZj%U%%@x(%g=eFHp*Ai<NmBp^E?|$FU9v?&4%?5}!9pR>1p$mczRt60$MoT=%H+N7C-(tI7-y>YDS|}+)sP%dU#g;%QM{l8)OaW3!v<G$|q}O=~5sKX_(h;%s1O76V#h;Li=pBxd^oR;M)#8|>Sr#IXq8ul~;R!Gp50ItFF)890j8k*OF{v4?n9L6YM9FA^JV_$T5)YFc(TDc}A{Pwl+1W?roR9x}TyagmtIaiLGNo)f(<o(hg;IzsWJQtT)(6UNeNE!@{4%9(g~nLx5){WMFD^<HSymwWO0c**F90!_QvVtGbRxjntEvCnzhOTBbTDIb",
+  "text": [
+   "!\"#$%&'()*+,-./012345678",
+   "9:;<=>?@ABCDEFGHIJKLMNOP",
+   "QRSTUVWXYZ[\\]^_`abcdefgh",
+   "ijklmnopqrstuvwxyz{|}~"
+  ]
+ },
+ {
+  "fork": "rm",
+  "screen": "submenu",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-p;^F%E(-6o!A&$^#ZxC(|Q%0^}0zj*ct_VhlJsIy!m;kHF{=oJfzrV!~j+zBUpM0DgJ>^ZIvqZQlccRla*XFVLE!ZI!NYGC((r;C#IsD@ocGO5OApqq4Cod?`slkQ4+W&Mh7vSPQ&-nn^io`R3KQL@T8#m{)`4#G)}hec!ue?ul6diXs6Dg1M7Fu)(`ymUUgnT~`zxOTn@n?AWT=yBLeNt-mgrv^XBJGT-lyWu9fJldqkc8(E8^9F6rbe?VpWpSad@^M^^$lmEX%hGFOrt*4(!n7aN4!0Xl|",
+  "text": [
+   "Sub-GHz",
+   "Read",
+   "> Read RAW",
+   "Saved"
+  ]
+ },
+ {
+  "fork": "rm",
+  "screen": "submenu without header, label cut",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-p;F%MHRX3^hWCmP<FN*aVi~$_%}fM110m(oq;CgP@f7#VMZ?9N_giwf$m6tsNpkP<roaARjy>SA-{bfU5F9hywO_$`N$$k^BrheJ`s@NKNt^aJgE|DMwJmYo;YJWf6$8c!`>C&c8)L3v<rFl~*i&gn|3$S{GZ$B{^BHnN~ITx)GI%8__t98x~k&jOC6KI|-~TNA501lT|zEN=bHn=ud3>{)`OsRx7grQA<lb8$5yy&L{0ZdUsuyX8#GL|E0IH((FH<AJz#v!|4|YgU<Bh0{rs(>$<MqM>~)5(_Q$*`FHc{%1;",
+  "text": [
+   "Write to initial card",
+   "> Unlock with user passwor...",
+   "Info",
+   "Emulate"
+  ]
+ },
+ {
+  "fork": "rm",
+  "screen": "variable item list",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-oayQF4PI5M8XT*dK0?c#?!mbn@5s2>!*HOq8Q=l8h&DI7r5JmtCQm`eB~%0MWNDZv`L(>%iFn;2aPIz|ldxfjhy0=RFr6ScS91W79Na(xa7y;Jt5X?nipWW{D3O4S*u9w62H@lMG<e9xv9QiZUuGrA*eV>-r5!9cABZWJFo09REHOcHH}(`a+*P2yaDylgVM4ro+5Lo`eNAmb=IJ$AQpdjCSbG=WeixTD-7zr_=Ya8U6JlGgKoHR33x{mus9K0p_2X&mlzD{9-RJ#Y&L25nKigQE-p%XaDzKd+|T|WEOjkdU@4iCE2doxGj(}U{soGMiqaH=E48`p;juKnoIw|(@6PC^2m+wzx-4DGUlJFe<^tLboiXVB#(y(!fW~e0(?#9qW",
+  "text": [
+   "Modulation  <  AM650  >",
+   "> Hopping  <  OFF  >",
+   "Bin RAW  <  ON  >",
+   "Sound  <  OFF  >"
+  ]
+ },
+ {
+  "fork": "rm",
+  "screen": "popup",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-rld(Fwya3`DPq9N9F%9wDP>l#JpLJW5CK2pyp#c!bJz4edvN3i(LsAs#w$LLlHM+R8OuR^(hOW_dw;BTCuh{xn<X8SE|l%DKZW2DCUoJ&Ci$Z)i&?t%#y;&d|~>R@DDWk>-1>gb;4(dPsLfdipyJL^NU~;tK7IIW?<NJcd2S)SM277UJd@e|^*))vztO",
+  "text": [
+   "Success!",
+   "Saved to SD card"
+  ]
+ },
+ {
+  "fork": "rm",
+  "screen": "dialog",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-pN}F;c@Y5WF}Eago9WMT!jL2^35!y#Rk9PoUrdDXEw|gVF^L@Dp6}j4M5vv8^y<EWnO9os`6;Nr6|=?cVK5ZVYf4O8GO1kYbD}HCBX5g>D28N_FpN*~x_9_5E2uPnb+bSHl4ei9BkYpz0Jy_?%1_kD*6w2%R1_ovuwCt0zRG>Gdtlm&+;47mEjoXx+r|3t7}h)^X%To)tZzhWhU5ZRR=|1c0m6qY+3OxCFJETKF}UPtN`y16o`SSd%n^<F>Y&a)|G^>;*`JwV)!BBw5Qdgk%1}&q&c+IA*O7MzoV0YQHG{JW9$sTI)thB*Hw;KlH9B(3HK#pM9Yjo$s50s<JGr6e(GjrPSDbS7keC?;)GJ?e<Hfr2`(UAXBP_=ohN6_{R",
+  "text": [
+   "Delete file?",
+   "Really delete",
+   "IR_remote_1.ir",
+   "[Back]  [OK]  [Delete]"
+  ]
+ },
+ {
+  "fork": "rm",
+  "screen": "text input",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-pN}Jx;?g6n=4CFaZ=(Wne&1m^yL-l86o&djJNG5Tq6=fk>$`bj$%57#MO5Bo4q4D!~CN(V-v|c<<RM6p4v`j{Uy(XFJaipj5h9LNXf7V5ZarKS+w=5CBxE(EF`pOlKZQq=f%ttaYvlX8jAfe$vaw7~m5iaD)_20K0d0*U%)u&cT6C%Mlz2K_q|_mJd9<CNqRYWIUK<R!U1`_EK5Q{3bHHmvS*Hn`gD#?aKD}%fzIHcUV<Q1;7Lc6W4XuiFgixV{VF3ELyGBp4Fwt9_6Vj!lVZk0ncx2nINtAv}Ur6Hcr!x#wM7qif2Ufq9|f(v8|;(Tv1s#2HO$)kzMcRVrBC%9xxl0MwZV0+1vgc4sCVXi9bSe-uk}(LS%+y%>9>la@z|qAds{Zj0yuG#0>>kIt+)7jbCWy$s|c$r`>LM+MV);^BEms7)1}98AZ|HCkevi=r}%!LwW<X;jU3NRbAATt?3#{XGN{hd7dpTJq#7r;{m2=o48qe-n&fu7Z(XF{j}ffU8VfEup{^-HygI>HT-`}{Q?M5m)`",
+  "text": [
+   "Name the card",
+   "My_card",
+   "q w e r t y u i o p  0 1 2 3",
+   "a s d f g h j k l  4 5 6",
+   "z x c v b n m _  [save]  7 8 9"
+  ]
+ },
+ {
+  "fork": "rm",
+  "screen": "byte input",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-pm-ziz@X5XR4q(~L3dpKOo;9-v!QkYc1P-8?e#1XUQ>Kw>Cc`WP$~57CEU%+R@FOhxL{cFu_)OsM@7>%Oy{*!lSkQ1ttK3VX&fU<HFrh^fv1pwN9L-*Uc%e-cqz@-fGUk1^VgaWnLnTG;i&B!?2p(m5OsUimW^3|!(tHi;)06qM3jlTeIyND468>_U~0C!tMz76kW7L2##a8?X*zs&$l@b|!W(t)dyYTz<2aLdx#f%X?SKLh}gsH5$g!skN!K3trDigb-<ERh<ZAs=l5k?LW@x>f>`&%YZfNMbYSKI2=V$Pi2&P6uHuC*V-#}5{@kx*K=FFPGbSQbHsf`?&drJ*qH-1dW_>3w^kKF#i*H(tCe1{7we-gic^b{<ZbgzX6yAgnJ<@fGTUq(h&;IkZA-A>Ejcsc*plY8V`(@o8Ct(HC4`{",
+  "text": [
+   "Enter hex",
+   "[D]  AD  BE  EF",
+   "[0]  1 2 3 4 5 6 7",
+   "8 9 A B C D E F  save"
+  ]
+ },
+ {
+  "fork": "rm",
+  "screen": "number input",
+  "dark": false,
+  "orientation": 0,
+  "frame": "c-muN_#>d;@Q2|80}y=>5O@GYKp`OUARr(CB*H*rz{t?x;OOAs=;#QhKnTPJiGaB@0}U`2{0Cx=KMWi#E-DfX9V{v;Hy9EEJpMS)*yI0U41NJ15EKvu0RaIp0T!S!;D_1&=ifiMcX{jN{{8y{<S8h8fJrC_2uw(TF(<&74Gstuq<|kREk~ZTzyZq-n1sB&y^WQ%wT->KJdnr2!p_11kziqCg)x~}SXh{$35JoCos|sxfx#>&jLrW*Fh@j0<O$T7K;{Fe{VYdRWFX8NDxhQm1{N+ZE<Z@K`XA%Om7a`+ot-}!D;pat84FjgG-UjTk_#9au`n4J2`L~BFtcC*;NS!R^95*-",
+  "text": [
+   "Number",
+   "1234",
+   "[0]  1 2 3 4",
+   "5 6 7 8 9  save"
+  ]
+ },
+ {
+  "fork": "rm",
+  "screen": "submenu",
+  "dark": true,
+  "orientation": 0,
+  "frame": "c-p;^F%E(-6ow%VBrY7GVe$x$9Kj<vIyyQEAqL{Y=;-bx&=YushRM|hc-Y3@zBUpM0DgJ>^ZIvqZQlccdwyCjwh)3N2&9OyH$a4sZns$(tEz$kQm(}rqjIsTd!<N2lhOnt&Mj{~uoigr^ipcn^5HymiI7spFs}y7o<(4KJkN8<^Q~VUsA)8)>z+>jzy&j(siP>m`F@)EEGbJp*f*<Y?_w-ww*EC?$}~F^Nq#(LNnRACldoNx8(E7Z8I9{Oe?V;dU%A$E^M^?glmEX%wQbuEt*4(!n7aN4ysRb*",
+  "text": [
+   "Sub-GHz",
+   "Read",
+   "> Read RAW",
+   "Saved"
+  ]
+ },
+ {
+  "fork": "rm",
+  "screen": "variable item list",
+  "dark": true,
+  "orientation": 0,
+  "frame": "c-oayQF4PI5UrDgFrLK8NjM6c$&C5)2yOo|y#&cgOm4tW#n#GpmtCQm`eB~%0MWNDZv`MIYrt3qU<?o`z|lawfji28<~<W1ScS2~Rp0kj(xa6HrM2#9t}A-PW{D3O9Y7!+y&s7jlMLX}9xv7q<|!(L5M0(9hT#h)A7wuWWW+Rw9Di33?%bP(`a<tK2yaERm&vs(%WH8*E`<eqmfOYnmzvOFjIM4^r?$3<I=ry8=ksg58O`A+GgKoHRIY^u$3vW70E(A_&p}1k^kOeB#Y&L25nKigQ8171Xa8?+H}OCE<Q98f`1$r?CE4!TxGj(}V2qw?Cd_|}=E48`p;juKno0k`(@6PC^2ojLzx-4DDdwN6e<^tPboiXVB#(y(!fW~e0s&bRi~",
+  "text": [
+   "Modulation  <  AM650  >",
+   "> Hopping  <  OFF  >",
+   "Bin RAW  <  ON  >",
+   "Sound  <  OFF  >"
+  ]
+ },
+ {
+  "fork": "rm",
+  "screen": "dialog",
+  "dark": true,
+  "orientation": 0,
+  "frame": "c-pN}F;c@Y5L9eHo-jnVXEHAD8I*p4A3))fXJn`-^8gB-kS~}QsLD`4#>1pYLE$2WLlWmWos`6;Nr6|=?cVK5Zj5*tQr0U4m_iOIHCB{TmTrVtD*0X~$;rg(@%~w3PuOgBKl=mji5hC0pz0Jy_?%4KZm~y92%R1$ovuwCt0xq@_4g+(=kql#7mGJ6Xnp1R6Is+3)^XGnjTJq?NB`sHVdXkiRS2`$s}VpOxm3QJTGT$3Th9I;2U=VWSd%n^<F>Y&a)|G^>;));sivZ{ESst`v}69k&q%>sIA*QTMzoV0YQL!eJW9$sLI_VPAc8oK@5CsIz?7kYt6?M<o$s5043Z=XBq<e!p%UO-2VpyD?*W^m@%To7r2!1AAX7<?=oixG184",
+  "text": [
+   "Delete file?",
+   "Really delete",
+   "IR_remote_1.ir",
+   "[Back]  [OK]  [Delete]"
+  ]
+ },
+ {
+  "fork": "rm",
+  "screen": "submenu",
+  "dark": true,
+  "orientation": 1,
+  "frame": "c-p;E?Fqs#5N&V(=>#`QR<J+(?Fb#ggccm5I6+s?Nz#HSg4k9;qG@yHQojahJuZ*Sdx1xihjSdard0*V^BfRp^4lzqWA)O<_Se=rB=Bu%>Wne%kN<=XR%IAcvqnnUuyDO~$XMekf^8I)ADXd=_uq)YYW3<QP1D5VidZRykOYF@O$)IZ{r$fo_$HxR@a42uf*|;VzYl@^B%yWxuY0AQ)q^@IwSWu(kQQ*IGQR8;4yvbs)9i#X@_*M4W3VW?t|;)bKUarZ)6Ffm+BiyU>f7#gEU$F_3Fv(%_W",
+  "text": [
+   "Sub-GHz",
+   "Read",
+   "> Read RAW",
+   "Saved"
+  ]
+ },
+ {
+  "fork": "rm",
+  "screen": "dialog",
+  "dark": true,
+  "orientation": 1,
+  "frame": "c-pN}F;2rU6t$EkV{Q=c!O)BudxLTWZjd4datjzMbz$$2Y#qy10Yl9~BY_krQDu`<{rqn`p`Jh@FSg(Ff6w2FWX4#;g<_0dEf&{ouI5H4L&EocG7(@w+7BKgrA>i59u!3p@bl1+WGtOtC^k(~>`BXG9LLmA2_7K{Le+>KjmuSC*IKG$-}R`3s4Gg4S@o&P2@Of7>3PRSpA_&r68k|yAksx6enw)mI+WOR|A&+Uo{;m>7QPM#1u~bQq*QvLh^fl{fA%lWuQ}u}5;n`_8Zs|4!n3qmt<k$_+dC|Ia7%mbTy8fz4@Sqy<&$HboFrn*n`bkC?0y$cAPi~f*_UVzrV+^mDIDwe=I!%c;%jd4eRB>)QGRgI=?6}wj`MCXjZk7=;^q(d1`?HZT>",
+  "text": [
+   "Delete file?",
+   "Really delete",
+   "IR_remote_1.ir",
+   "[Back]  [OK]  [Delete]"
+  ]
+ }
+]

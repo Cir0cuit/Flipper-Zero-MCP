@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import random
 import string
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -22,9 +25,12 @@ from flipper_zero_mcp.keyboard import (
     layout_for_fork,
     key_position,
     move_cursor,
+    plan_ascii_entry,
     plan_text_entry,
     supported_characters,
 )
+from flipper_zero_mcp.testing.fake_keyboard import FakeTextInput
+from flipper_zero_mcp.testing.firmware_profiles import PROFILES, FirmwareProfile
 
 
 def replay(model: KeyboardModel, steps: list[tuple[str, str]]) -> KeyboardModel:
@@ -408,6 +414,133 @@ def test_model_text_cursor_mode() -> None:
     m = KeyboardModel("x", start=(0, 0))  # stock: UP on top row does nothing
     m.press("up")
     assert not m.cursor_select and m.cursor == (0, 0)
+
+
+# --------------------------------------------------------------------------- the real C code
+
+TRACES: dict[str, list[dict[str, Any]]] = json.loads(
+    (Path(__file__).parent / "data" / "text_input_traces.json").read_text()
+)["traces"]
+_TRACE_KEYS = {"u": "up", "d": "down", "l": "left", "r": "right", "o": "ok", "b": "back"}
+_TRACE_KINDS = {"s": "short", "l": "long", "r": "repeat"}
+
+
+def _is_ascii(event: str) -> bool:
+    return event[0].isdigit()
+
+
+@pytest.mark.parametrize("profile", PROFILES, ids=lambda p: p.name)
+def test_fake_keyboard_does_what_the_firmware_does(profile: FirmwareProfile) -> None:
+    """Replay what each firmware's compiled text_input.c did with random keys and ASCII events."""
+    assert len(TRACES[profile.name]) == 70
+    for trace in TRACES[profile.name]:
+        field = FakeTextInput(
+            trace["text"],
+            profile=profile,
+            buffer_size=trace["size"],
+            clear_default_text=trace["highlight"],
+            validator=(lambda text: text != "bad") if trace["validator"] else None,
+        )
+        for event in trace["events"].split():
+            if _is_ascii(event):
+                field.ascii(int(event, 16))
+            else:
+                field.press(_TRACE_KEYS[event[0]], _TRACE_KINDS[event[1]])
+        assert (field.text, field.enter_count) == (trace["result"], trace["saved"]), trace
+
+
+@pytest.mark.parametrize("profile", PROFILES, ids=lambda p: p.name)
+def test_model_does_what_the_firmware_does(profile: FirmwareProfile) -> None:
+    """The same for KeyboardModel, which knows neither validators, ASCII events nor the symbol page.
+
+    Regression: a repeated OK works on Save and backspace of the custom firmwares, and Save leaves
+    default text highlighted there.
+    """
+    replayed = 0
+    for trace in TRACES[profile.name]:
+        events = trace["events"].split()
+        if trace["validator"] or any(map(_is_ascii, events)):
+            continue
+        m = KeyboardModel(
+            trace["text"],
+            clear_default_text=trace["highlight"],
+            buffer_size=trace["size"],
+            layout=layout_for_fork(profile.origin_fork),
+        )
+        try:
+            for event in events:
+                m.press(_TRACE_KEYS[event[0]], _TRACE_KINDS[event[1]])
+        except NotImplementedError:
+            continue
+        assert (m.text, m.enter_count) == (trace["result"], trace["saved"]), trace
+        replayed += 1
+    if profile.name in ("official", "unleashed"):
+        assert replayed > 30
+
+
+def test_model_repeated_ok_on_the_custom_firmwares() -> None:
+    for layout in (UNLEASHED, MOMENTUM):
+        m = KeyboardModel("abc", layout=layout)
+        m.press("ok", "repeat")
+        assert m.enter_count == 1
+        m = KeyboardModel("abc", clear_default_text=True, layout=layout)
+        m.press("ok")
+        assert m.clear_default_text
+        m = KeyboardModel("abc", start=layout.backspace_position, layout=layout)
+        m.press("ok", "repeat")
+        assert m.text == "ab"
+    m = KeyboardModel("abc")
+    m.press("ok", "repeat")
+    assert m.enter_count == 0
+
+
+@pytest.mark.parametrize("profile", PROFILES, ids=lambda p: p.name)
+def test_layouts_have_the_keys_of_the_firmware(profile: FirmwareProfile) -> None:
+    layout = layout_for_fork(profile.origin_fork)
+    assert layout.rows == profile.keyboard_rows and layout.symbol_rows == profile.symbol_rows
+    assert layout.top_up_enters_cursor is profile.text_cursor_mode
+    assert layout.fixups_into_row is not profile.fixups_on_every_row
+
+
+# --------------------------------------------------------------------------- ASCII events
+
+ASCII_PROFILES = [p for p in PROFILES if p.ascii_events]
+
+
+def test_ascii_characters_add_the_symbol_page() -> None:
+    chars = supported_characters(MOMENTUM, ascii_events=True)
+    assert chars.startswith(supported_characters(MOMENTUM)) and len(chars) == len(set(chars)) == 86
+    assert set(chars) - set(supported_characters(MOMENTUM)) == set("!@#$%^&()~+-=[]{}.,;`'")
+    assert supported_characters(STOCK, ascii_events=True) == supported_characters(STOCK)
+
+
+@pytest.mark.parametrize("profile", ASCII_PROFILES, ids=lambda p: p.name)
+def test_ascii_plan_types_every_character_in_every_place(profile: FirmwareProfile) -> None:
+    rng = random.Random(5)
+    chars = supported_characters(MOMENTUM, ascii_events=True)
+    texts = [c + c for c in chars] + ["".join(rng.choices(chars, k=rng.randint(1, 21))) for _ in range(300)]
+    for text in texts:
+        old = rng.choice(["", "Old_name"])
+        field = FakeTextInput(old, profile=profile, buffer_size=22, clear_default_text=bool(old) and rng.random() < 0.5)
+        for _ in range(rng.randint(0, 4)):  # wherever the cursor is
+            field.press(rng.choice(["down", "left", "right"]))
+        for value in plan_ascii_entry(text, clear_existing=len(old), max_length=21):
+            assert field.ascii(value)
+        assert field.text == text and field.enter_count == 1
+
+
+def test_ascii_plan_validates() -> None:
+    assert plan_ascii_entry("a-B", clear_existing=2) == [8, 8, 0x61, 0x2D, 0x42, 13]
+    with pytest.raises(ValueError, match="takes no ASCII events"):
+        plan_ascii_entry("a", layout=STOCK)
+    with pytest.raises(ValueError, match="unsupported character"):
+        plan_ascii_entry("a/b")  # only on fields that "show illegal symbols"
+    with pytest.raises(ValueError, match="unsupported character"):
+        plan_ascii_entry("a\rb")
+    with pytest.raises(ValueError, match="at most 3"):
+        plan_ascii_entry("abcd", max_length=3)
+    with pytest.raises(ValueError, match="clear_existing"):
+        plan_ascii_entry("a", clear_existing=-1)
 
 
 # --------------------------------------------------------------------------- hex keypad (ByteInput)

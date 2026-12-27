@@ -69,6 +69,16 @@ Firmware forks (``KeyboardLayout``)
       ``col > 13 - 4`` -> ``col - 1``). UP on the top row enters text-cursor mode as in
       Unleashed, and characters are inserted at the caret (always the end for this planner).
 
+Typing without the cursor (Momentum and RogueMaster only)
+    The RPC request ``gui_send_ascii_event_request`` hands one character to the view
+    (``text_input_view_ascii_callback``). The view looks it up on both keyboards, selects that key
+    and runs the same ``text_input_handle_ok`` as an OK press, short or long as the case needs, so
+    the case of the first letter, the buffer limit and the validator behave as with buttons.
+    CR is ENTER and BS is BACKSPACE. It works from any cursor position, needs one request per
+    character and reaches the symbol keyboard (:attr:`KeyboardLayout.symbol_rows`). Characters on
+    neither keyboard are ignored without an error: :func:`plan_ascii_entry` refuses them. Checked
+    against the compiled text_input.c of both forks for every character (2026-12).
+
 The planner deletes existing text with long BACK presses (cheap and position independent),
 then walks the cursor along the shortest path to each key (breadth-first search over the
 real movement rules) and finally selects ENTER.
@@ -80,6 +90,8 @@ import logging
 from collections import deque
 from dataclasses import dataclass
 from typing import Final
+
+from flipper_zero_mcp.firmware import Fork, fork_of
 
 __all__ = [
     "KEYBOARD_ROWS",
@@ -97,6 +109,7 @@ __all__ = [
     "LAYOUTS",
     "layout_for_fork",
     "KeyboardModel",
+    "plan_ascii_entry",
     "plan_text_entry",
     "supported_characters",
     "key_position",
@@ -115,6 +128,18 @@ _ROW_1: Final = ("q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "0", "1", "2"
 _ROW_2: Final = ("a", "s", "d", "f", "g", "h", "j", "k", "l", BACKSPACE, "4", "5", "6")
 _ROW_3: Final = ("z", "x", "c", "v", "b", "n", "m", "_", ENTER, "7", "8", "9")
 
+#: Second page of the Momentum / RogueMaster keyboard, in reach of ASCII events only. Fields that
+#: "show illegal symbols" put ``_<>:"/\\|?*`` on its digit keys; those are not listed because nothing
+#: tells such a field apart.
+_SYMBOL_ROWS: Final = (
+    ("!", "@", "#", "$", "%", "^", "&", "(", ")", "0", "1", "2", "3"),
+    ("~", "+", "-", "=", "[", "]", "{", "}", BACKSPACE, "4", "5", "6"),
+    (SWITCH, ".", ",", ";", "`", "'", ENTER, "7", "8", "9"),
+)
+
+_ASCII_ENTER: Final = 0x0D
+_ASCII_BACKSPACE: Final = 0x08
+
 
 @dataclass(frozen=True)
 class KeyboardLayout:
@@ -126,12 +151,15 @@ class KeyboardLayout:
         fixups_into_row: False = stock rules (the column fix-up applies on every vertical
             move); True = fix-ups only when moving into row 0 (UP) or row 1 (DOWN).
         top_up_enters_cursor: UP on the top row switches to the text-cursor mode.
+        symbol_rows: The second page behind the SWITCH key, empty if there is none. Only
+            :func:`plan_ascii_entry` types its characters.
     """
 
     name: str
     rows: tuple[tuple[str, ...], ...]
     fixups_into_row: bool = False
     top_up_enters_cursor: bool = False
+    symbol_rows: tuple[tuple[str, ...], ...] = ()
 
     @property
     def enter_position(self) -> tuple[int, int]:
@@ -175,22 +203,24 @@ STOCK: Final = KeyboardLayout("stock", (_ROW_1, _ROW_2, _ROW_3))
 UNLEASHED: Final = KeyboardLayout("unleashed", (_ROW_1, _ROW_2, _ROW_3), top_up_enters_cursor=True)
 #: Momentum and RogueMaster: switch key first in row 3, fix-ups only into rows 0/1.
 MOMENTUM: Final = KeyboardLayout(
-    "momentum", (_ROW_1, _ROW_2, (SWITCH, *_ROW_3)), fixups_into_row=True, top_up_enters_cursor=True
+    "momentum",
+    (_ROW_1, _ROW_2, (SWITCH, *_ROW_3)),
+    fixups_into_row=True,
+    top_up_enters_cursor=True,
+    symbol_rows=_SYMBOL_ROWS,
 )
 LAYOUTS: Final[dict[str, KeyboardLayout]] = {k.name: k for k in (STOCK, UNLEASHED, MOMENTUM)}
 
 
 def layout_for_fork(fork: str | None) -> KeyboardLayout:
-    """Pick the layout from the device's ``firmware_origin_fork`` (e.g. ``"Momentum"``).
+    """Pick the layout from the device's ``firmware_origin_fork`` (e.g. ``"Momentum"``, ``"RM"``).
 
     Only forks whose text_input.c was checked are mapped; anything else gets ``stock``.
     """
-    f = (fork or "").strip().lower()
-    if "momentum" in f or "roguemaster" in f:
+    family = fork_of(fork)
+    if family in (Fork.MOMENTUM, Fork.ROGUEMASTER):
         return MOMENTUM
-    if "unleashed" in f:
-        return UNLEASHED
-    return STOCK
+    return UNLEASHED if family is Fork.UNLEASHED else STOCK
 
 
 #: Stock layout rows (kept for backwards compatibility; see :data:`LAYOUTS`).
@@ -295,9 +325,62 @@ def _shortest_path(start: tuple[int, int], goal: tuple[int, int], layout: Keyboa
     raise ValueError(f"keyboard position {goal!r} unreachable from {start!r}")  # pragma: no cover
 
 
-def supported_characters(layout: KeyboardLayout = STOCK) -> str:
-    """Return every character :func:`plan_text_entry` can type, in a stable order."""
-    return "".join(layout.char_keys())
+def supported_characters(layout: KeyboardLayout = STOCK, *, ascii_events: bool = False) -> str:
+    """Return every character :func:`plan_text_entry` can type, in a stable order.
+
+    With ``ascii_events`` it is every character :func:`plan_ascii_entry` can type, which adds the
+    symbols of :attr:`KeyboardLayout.symbol_rows`.
+    """
+    chars = list(layout.char_keys())
+    if ascii_events:
+        chars += [k for row in layout.symbol_rows for k in row if k not in _SPECIAL and k not in chars]
+    return "".join(chars)
+
+
+def _check_text(text: str, clear_existing: int, max_length: int | None, supported: str) -> None:
+    """Validation shared by :func:`plan_text_entry` and :func:`plan_ascii_entry`."""
+    if clear_existing < 0:
+        raise ValueError("clear_existing must be >= 0")
+    if max_length is not None:
+        if max_length < 1:
+            raise ValueError("max_length must be >= 1")
+        if len(text) > max_length:
+            raise ValueError(
+                f"text is {len(text)} characters but the field holds at most {max_length}; the Flipper "
+                "would silently drop the rest (shorten it, or pass the field's real capacity)"
+            )
+    bad = sorted({c for c in text if c not in supported})
+    if bad:
+        raise ValueError(
+            f"unsupported character(s) {''.join(bad)!r}; the Flipper keyboard supports only {supported!r}"
+        )
+
+
+def plan_ascii_entry(
+    text: str, *, clear_existing: int = 0, max_length: int | None = None, layout: KeyboardLayout = MOMENTUM
+) -> list[int]:
+    """Plan the ASCII events that type ``text`` into a firmware ``TextInput`` and save it.
+
+    Only for firmware that has ``gui_send_ascii_event_request`` (``Fork.has_ascii_events``). The
+    keyboard's cursor may be anywhere, but the text caret must be at the end, where the view puts it.
+
+    Args:
+        text: Text to enter; see :func:`supported_characters` with ``ascii_events=True``.
+        clear_existing: Number of characters to delete first, as in :func:`plan_text_entry`.
+        max_length: Capacity of the field, as in :func:`plan_text_entry`.
+        layout: The firmware's keyboard; it must have :attr:`KeyboardLayout.symbol_rows`.
+
+    Returns:
+        Event values: a backspace per character to clear, the text, then ENTER.
+
+    Raises:
+        ValueError: On an unsupported character, a layout without ASCII events, a negative
+            ``clear_existing`` or text longer than ``max_length``.
+    """
+    if not layout.symbol_rows:
+        raise ValueError(f"the {layout.name} keyboard takes no ASCII events")
+    _check_text(text, clear_existing, max_length, supported_characters(layout, ascii_events=True))
+    return [_ASCII_BACKSPACE] * clear_existing + [ord(c) for c in text] + [_ASCII_ENTER]
 
 
 def plan_text_entry(
@@ -307,6 +390,7 @@ def plan_text_entry(
     clear_existing: int = 0,
     max_length: int | None = None,
     layout: KeyboardLayout = STOCK,
+    existing: int = 0,
 ) -> list[tuple[str, str]]:
     """Plan the button presses that type ``text`` into a firmware ``TextInput`` and save it.
 
@@ -330,6 +414,9 @@ def plan_text_entry(
     shows highlighted default text, which behaves the same), as the firmware decides
     case from ``text_length == 0 or clear_default_text``.
 
+        existing: Characters the field holds before ``clear_existing`` of them are deleted. While any are
+            left the firmware does not capitalise the next letter by itself.
+
     Returns:
         ``(key, kind)`` presses where ``key`` is ``up/down/left/right/ok/back`` and ``kind``
         is ``"short"`` or ``"long"``. The plan always ends by selecting ENTER.
@@ -338,27 +425,12 @@ def plan_text_entry(
         ValueError: On an unsupported character, a negative ``clear_existing``, an invalid
             ``start`` or text longer than ``max_length``.
     """
-    if clear_existing < 0:
-        raise ValueError("clear_existing must be >= 0")
-    if max_length is not None:
-        if max_length < 1:
-            raise ValueError("max_length must be >= 1")
-        if len(text) > max_length:
-            raise ValueError(
-                f"text is {len(text)} characters but the field holds at most {max_length}; the Flipper "
-                "would silently drop the rest (shorten it, or pass the field's real capacity)"
-            )
+    _check_text(text, clear_existing, max_length, supported_characters(layout))
     pos = _check_position(tuple(start), layout)  # type: ignore[arg-type]
     char_keys = layout.char_keys()
-    bad = sorted({c for c in text if c not in char_keys})
-    if bad:
-        raise ValueError(
-            f"unsupported character(s) {''.join(bad)!r}; the Flipper keyboard supports only "
-            f"{supported_characters(layout)!r}"
-        )
 
     steps: list[tuple[str, str]] = [("back", "long")] * clear_existing
-    length = 0
+    length = max(0, existing - clear_existing)
     for ch in text:
         key, want_upper = char_keys[ch]
         goal = layout.position(key)
@@ -495,8 +567,9 @@ class KeyboardModel:
             else:
                 self._row, self._col = move_cursor((self._row, self._col), key, self.layout)
         elif key == "ok":
-            if kind != "repeat":  # OK repeat is not handled (text_input.c:402-424)
-                self._handle_ok(shift=kind == "long")
+            # Official firmware ignores a repeated OK (text_input.c:402-424).
+            if kind != "repeat" or self.layout.top_up_enters_cursor:
+                self._handle_ok(shift=kind == "long", repeat=kind == "repeat")
         elif kind == "short":
             self._cancelled = True
         else:
@@ -522,8 +595,12 @@ class KeyboardModel:
             self._text = self._text[: self._caret - 1] + self._text[self._caret :]
             self._caret -= 1
 
-    def _handle_ok(self, *, shift: bool) -> None:
-        """Port of ``text_input_handle_ok`` (text_input.c:309-340)."""
+    def _handle_ok(self, *, shift: bool, repeat: bool = False) -> None:
+        """Port of ``text_input_handle_ok`` (text_input.c:309-340).
+
+        Unleashed and Momentum differ: a repeated OK works on ENTER and BACKSPACE, and ENTER
+        leaves default text highlighted.
+        """
         selected = self.selected_key
         length = len(self._text)
         toggle = length == 0 or self.clear_default_text
@@ -533,11 +610,13 @@ class KeyboardModel:
             if length >= self.minimum_length:
                 self._entered = True
                 self.enter_count += 1
+            if self.layout.top_up_enters_cursor:
+                return
         elif selected == SWITCH:
             raise NotImplementedError("Momentum's symbol keyboard is not modelled")
         elif selected == BACKSPACE:
             self._backspace()
-        else:
+        elif not repeat:
             char = _to_upper(selected) if toggle else selected
             if self.clear_default_text:
                 self._text = ""

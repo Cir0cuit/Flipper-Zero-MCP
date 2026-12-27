@@ -7,6 +7,8 @@ BleTransport), so a transport bug cannot hide a modelling bug.
 from __future__ import annotations
 
 import asyncio
+import time
+import types
 from collections.abc import Callable
 from typing import Any
 
@@ -23,6 +25,7 @@ from flipper_zero_mcp.ble import (
 from flipper_zero_mcp.framing import StreamDecoder, frame_message
 from flipper_zero_mcp.proto import flipper_pb2, system_pb2
 from flipper_zero_mcp.testing.fake_ble import FakeBleakError, FakeBlePeripheral
+from flipper_zero_mcp.testing.fake_flipper import FakeFlipper
 
 
 def _ping_frame(cid: int, size: int) -> bytes:
@@ -71,8 +74,9 @@ def test_credits_start_full_and_refill_only_after_drain(periph: FakeBlePeriphera
         frame = _ping_frame(1, 300)
         await client.write_gatt_char(CHAR_TO_FLIPPER_UUID, frame, response=True)
         assert periph.wait_idle()
-        # Credits left: no refill notification.
-        assert int.from_bytes(await client.read_gatt_char(CHAR_FLOW_CONTROL_UUID), "big") == 1024 - len(frame)
+        # Credits left: no refill notification, and the characteristic keeps the last notified value.
+        assert periph.credits == 1024 - len(frame)
+        assert int.from_bytes(await client.read_gatt_char(CHAR_FLOW_CONTROL_UUID), "big") == 1024
         notes = periph.credit_notifications
         await asyncio.sleep(0.05)
         assert periph.credit_notifications == notes
@@ -197,6 +201,88 @@ def test_rpc_status_write_restarts(periph: FakeBlePeripheral) -> None:
 
     asyncio.run(_session(periph, body))
     assert periph.restarts == 1
+
+
+@pytest.mark.parametrize(
+    ("fork", "keeps"), [("Official", True), ("Unleashed", True), ("Momentum", False), ("RM", False)]
+)
+def test_pin_lock_per_fork(fork: str, keeps: bool) -> None:
+    flipper = FakeFlipper(fork=fork)
+    p = FakeBlePeripheral(flipper, name="Fakey")
+
+    async def body(client: Any, seen: dict[str, list[bytes]]) -> None:
+        await asyncio.to_thread(p.pin_lock)
+        assert flipper.locked and client.is_connected and p.session_open is keeps
+        if not keeps:
+            await _wait(lambda: seen["flow"][-1:] == [bytes(4)])
+            assert await client.read_gatt_char(CHAR_FLOW_CONTROL_UUID) == bytes(4)
+            # Nobody listens to a restart request without a session.
+            await client.write_gatt_char(CHAR_RPC_STATUS_UUID, bytes(4), response=True)
+            assert client.is_connected and p.restarts == 0
+        await asyncio.to_thread(p.pin_unlock)
+        await _wait(lambda: p.session_open)
+        assert not flipper.locked
+        await client.write_gatt_char(CHAR_TO_FLIPPER_UUID, _ping_frame(1, 3), response=True)
+        await _wait(lambda: any(m.command_id == 1 for m in _decode(seen)))
+
+    try:
+        asyncio.run(_session(p, body))
+    finally:
+        p.shutdown()
+        flipper.shutdown()
+
+
+def test_the_end_of_an_old_session_does_not_drop_the_new_one(periph: FakeBlePeripheral) -> None:
+    """The sender thread notices the end of a session late, when the next one is open already."""
+    take = periph.flipper.ble_take
+
+    def late(size: int, timeout: float, session: int | None = None) -> bytes | None:
+        data = take(size, timeout, session)
+        end = time.monotonic() + 1
+        while data is None and periph._flipper_session == session and time.monotonic() < end:
+            time.sleep(0.001)
+        return data
+
+    periph.flipper.ble_take = late  # type: ignore[method-assign]
+    periph.rpc_while_locked = False
+
+    async def body(client: Any, seen: dict[str, list[bytes]]) -> None:
+        await asyncio.to_thread(periph.pin_lock)
+        await asyncio.to_thread(periph.pin_unlock)
+        await _wait(lambda: periph.session_open)
+        await asyncio.sleep(0.2)
+        assert client.is_connected and periph.session_open and not periph.disconnect_reasons
+
+    asyncio.run(_session(periph, body))
+
+
+def test_a_left_link_keeps_the_session(periph: FakeBlePeripheral) -> None:
+    device = types.SimpleNamespace(address=periph.address)
+
+    async def body(client: Any, seen: dict[str, list[bytes]]) -> None:
+        await client.write_gatt_char(CHAR_TO_FLIPPER_UUID, _ping_frame(1, 300)[:100], response=True)
+        periph.leave_link()
+        assert not client.is_connected and periph.session_open
+        with pytest.raises(FakeBleakError, match="not found"):
+            await periph.client_factory(periph.address).connect()
+        heir = periph.client_factory(device)
+        await heir.connect()
+        # The credits of the dead program are gone, the characteristic does not tell.
+        assert periph.credits == 924
+        assert int.from_bytes(await heir.read_gatt_char(CHAR_FLOW_CONTROL_UUID), "big") == 1024
+        await heir.start_notify(CHAR_FROM_FLIPPER_UUID, lambda _s, d: seen["data"].append(bytes(d)))
+        await heir.write_gatt_char(CHAR_TO_FLIPPER_UUID, _ping_frame(1, 300)[100:], response=True)
+        await _wait(lambda: any(m.command_id == 1 for m in _decode(seen)))  # one frame from two programs
+        periph.leave_link()
+        periph.end_os_link()
+        assert not periph.session_open
+        fresh = periph.client_factory(periph.address)
+        await fresh.connect()
+        await _wait(lambda: periph.session_open)
+        assert periph.credits == 1024
+        await fresh.disconnect()
+
+    asyncio.run(_session(periph, body))
 
 
 def test_power_state_charging_bits(periph: FakeBlePeripheral) -> None:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flipper-zero-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server that lets an AI assistant operate a Flipper Zero over USB or Bluetooth LE: screen, buttons, files, apps, CLI, GPIO and Sub-GHz capture analysis."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -27,6 +27,8 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
   "Topic :: Software Development :: Embedded Systems",
   "Topic :: System :: Hardware",
@@ -46,7 +48,7 @@ Issues = "https://github.com/Cir0cuit/Flipper-Zero-MCP/issues"
 
 [project.optional-dependencies]
 # dbus-fast lets the BlueZ pairing agent be tested on every OS (bleak pulls it in on Linux).
-test = ["pytest>=8", "anyio>=4", "dbus-fast>=4"]
+test = ["pytest>=8", "pytest-xdist>=3.6", "anyio>=4", "dbus-fast>=4"]
 
 [project.scripts]
 flipper-zero-mcp = "flipper_zero_mcp.server:main"

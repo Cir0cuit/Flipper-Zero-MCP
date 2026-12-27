@@ -5,9 +5,14 @@
 USB CDC port of a real Flipper Zero running firmware a8a24de with protobuf 0.25. Pass it to the
 transport with ``FlipperTransport(serial_factory=lambda port: fake)``.
 
-It is meant to be an *independent oracle*: it does its own varint framing and never imports
-``flipper_zero_mcp.transport``/``framing``/``screen``. Behaviour reproduced (see docs/DESIGN.md and the
-firmware citations in the research notes, "gaps.md" section D):
+``FakeFlipper(profile=...)`` runs another firmware: official, Momentum, Unleashed or RogueMaster, see
+:mod:`~flipper_zero_mcp.testing.firmware_profiles` for all that differs. ``fork="Momentum"`` is the
+shortcut that keeps the default main menu.
+
+It is meant to be an *independent oracle*: it does its own varint framing, brings its own keyboard
+(:mod:`~flipper_zero_mcp.testing.fake_keyboard`) and never imports
+``flipper_zero_mcp.transport``/``framing``/``screen``/``keyboard``/``firmware``. Behaviour reproduced (see
+docs/DESIGN.md and the firmware citations in the research notes, "gaps.md" section D):
 
 * DTR low→high starts a fresh shell: MOTD + ``"\\r\\n>: "`` after ``motd_delay`` seconds; DTR low
   kills the shell and any RPC session. Re-asserting DTR while high does nothing.
@@ -18,6 +23,9 @@ firmware citations in the research notes, "gaps.md" section D):
 * ``stop_session`` replies OK, then the device keeps running RPC (frames may still flow) until one
   more USB chunk arrives; that chunk is discarded and the prompt is printed. A decode error sends
   ``Empty{id 0, ERROR_DECODE}`` and behaves the same way.
+* A request the firmware does not know (ASCII events outside Momentum and RogueMaster) decodes to a
+  message without content: the same decode error. NOT_IMPLEMENTED comes only for messages it knows
+  but does not handle, such as responses.
 * Unsolicited messages (screen frames, desktop status, app state) carry ``command_id`` 0. Starting
   the screen stream sends the OK and then immediately one full frame; afterwards a frame is sent
   on every simulated redraw.
@@ -29,7 +37,14 @@ firmware citations in the research notes, "gaps.md" section D):
 * CLI line editor: TAB completes a unique command-name prefix in place, bytes >= 0x7F and stray
   control bytes are dropped without echo (cli_shell_line.c / cli_shell_completions.c).
 * RPC-mode apps (``app_start`` with ``args="RPC"``) exit when their RPC session closes
-  (StopSession, decode error, DTR drop), as ``rpc_system_app_free`` makes them do.
+  (StopSession, decode error, DTR drop), as ``rpc_system_app_free`` makes them do. Keys the host
+  holds down are released then (``rpc_system_gui_free``), and only then.
+* CLI commands without CliCommandFlagParallelSafe are refused while an app runs; unknown ones get
+  the fork's error text. Registered commands that are not modelled print a line saying so.
+* Transmitting: a saved key's Send screen is on the air from the PRESS of OK (or of an arrow, with
+  custom buttons) to its RELEASE (:attr:`FakeUI.transmitting`), and so is the Sub-GHz app in RPC mode
+  between ``app_button_press`` and ``app_button_release`` (:attr:`FakeFlipper.app_transmitting`). On
+  Momentum's development builds and RogueMaster that release then crashes the Flipper.
 * Static nanopb strings (``AppButtonPress*Request.args``, ``AppLoadFileRequest.path``) longer than
   512 bytes fail to decode (ERROR_DECODE, session closes).
 * Rename follows ``storage_common_rename``: missing source = INVALID_NAME, an existing destination
@@ -68,6 +83,15 @@ from flipper_zero_mcp.proto import (
     storage_pb2,
     system_pb2,
 )
+from flipper_zero_mcp.testing.draw import draw_lines, draw_message, draw_text_keyboard
+from flipper_zero_mcp.testing.fake_keyboard import FakeTextInput
+from flipper_zero_mcp.testing.firmware_profiles import (
+    DEFAULT,
+    FirmwareProfile,
+    fap_manifest,
+    make_fap,
+    profile_for_fork,
+)
 
 __all__ = [
     "FakeFlipper",
@@ -96,56 +120,19 @@ NFC_PROMPT = b"\r\n[\x1b[32mnfc\x1b[0m]>: "
 #: NTAG216 page count; config pages per the NXP datasheet.
 NTAG216_PAGES = 231
 _NTAG_CFG0, _NTAG_PWD, _NTAG_PACK = 227, 229, 230
-FIRMWARE_LINE = "Firmware version: fake 0.0 (deadbeef built on 01-01-2026)"
-MOTD = (
-    b"\x1b[38;2;255;130;0m\r\n"
-    b"              _.-------.._                    -,\r\n"
-    b"          .-\"```\"--..,,_/ /`-,               -,  \\ \r\n"
-    b"       .:\"          /:/  /'\\  \\     ,_...,  `. |  |\r\n"
-    b"      /       ,----/:/  /`\\ _\\~`_-\"`     _;\r\n"
-    b"     '      / /`\"\"\"'\\ \\ \\.~`_-'      ,-\"'/ \r\n"
-    b"    |      | |  0    | | .-'      ,/`  /\r\n"
-    b"   |    ,..\\ \\     ,.-\"`       ,/`    /\r\n"
-    b"  ;    :    `/`\"\"\\` `        ,/`      /       FLIPPER CLI\r\n"
-    b"\r\n\x1b[97mWelcome to Flipper Zero Command Line Interface!\r\n"
-    b"Read the manual: https://docs.flipper.net/zero/development/cli\r\n"
-    b"Run `help` or `?` to list available commands\r\n"
-    b"\r\n\x1b[0m" + FIRMWARE_LINE.encode() + b"\r\n"
-)
+MOTD = DEFAULT.motd
 
-#: Main menu of the simulated GUI (loader_menu.c order).
 #: Buffer size (incl. NUL) of the fake's TextInput, as in the NFC "Name the card" dialog.
 TEXT_INPUT_BUFFER_SIZE = 22
 
-MENU_ITEMS: list[str] = [
-    "Sub-GHz",
-    "125 kHz RFID",
-    "NFC",
-    "Infrared",
-    "GPIO",
-    "iButton",
-    "Bad USB",
-    "U2F",
-    "Apps",
-    "Settings",
-]
+#: Main menu of the default profile.
+MENU_ITEMS: list[str] = list(DEFAULT.main_menu)
 #: MENUEXTERNAL apps (opened by name through the loader).
-MENU_EXTERNAL_APPS: tuple[str, ...] = tuple(MENU_ITEMS[:8])
+MENU_EXTERNAL_APPS: tuple[str, ...] = tuple(DEFAULT.external_apps)
 #: Internal SETTINGS apps (gaps.md B4).
-SETTINGS_APPS: tuple[str, ...] = (
-    "Passport",
-    "Bluetooth",
-    "Clock & Alarm",
-    "LCD and Notifications",
-    "Power",
-    "Expansion Modules",
-    "System",
-    "Desktop",
-    "About",
-    "Storage",
-)
+SETTINGS_APPS: tuple[str, ...] = DEFAULT.loader_list[1][1]
 #: Internal SYSTEM apps.
-SYSTEM_APPS: tuple[str, ...] = ("UpdaterApp", "JS Runner", "Delay Test")
+SYSTEM_APPS: tuple[str, ...] = DEFAULT.loader_list[0][1]
 
 KEY_NAMES: tuple[str, ...] = ("up", "down", "right", "left", "ok", "back")
 TYPE_NAMES: tuple[str, ...] = ("press", "release", "short", "long", "repeat")
@@ -160,6 +147,7 @@ ERROR = 1
 _GAME_FRAME_S = 0.1
 ERROR_DECODE = 2
 ERROR_NOT_IMPLEMENTED = 3
+ERROR_STORAGE_NOT_READY = 5
 ERROR_STORAGE_EXIST = 6
 ERROR_STORAGE_NOT_EXIST = 7
 ERROR_STORAGE_INVALID_PARAMETER = 8
@@ -168,6 +156,7 @@ ERROR_STORAGE_INVALID_NAME = 10
 ERROR_STORAGE_INTERNAL = 11
 ERROR_CONTINUOUS_COMMAND_INTERRUPTED = 14
 ERROR_INVALID_PARAMETERS = 15
+ERROR_APP_CANT_START = 16
 ERROR_APP_SYSTEM_LOCKED = 17
 ERROR_STORAGE_DIR_NOT_EMPTY = 18
 ERROR_VIRTUAL_DISPLAY_ALREADY_STARTED = 19
@@ -179,6 +168,7 @@ ERROR_GPIO_UNKNOWN_PIN_MODE = 59
 #: storage_error_get_desc() strings, keyed by the RPC status the FS error maps to.
 _FS_ERROR_DESC: dict[int, str] = {
     OK: "OK",
+    ERROR_STORAGE_NOT_READY: "filesystem not ready",
     ERROR_STORAGE_EXIST: "file/dir already exist",
     ERROR_STORAGE_NOT_EXIST: "file/dir not exist",
     ERROR_STORAGE_INVALID_PARAMETER: "invalid parameter",
@@ -194,6 +184,9 @@ _LIST_PER_PART = 8
 _INT_TOTAL = 256 * 1024
 _EXT_TOTAL = 8 * 1024 * 1024 * 1024
 _LOG_INTERVAL = 0.1
+#: From the release of the button in the Sub-GHz RPC scene to the end of the transmission, when its
+#: tick handler (every 100 ms) confirms the release again.
+_DOUBLE_CONFIRM_S = 0.15
 _GPIO_PINS = 8
 
 # --------------------------------------------------------------------------------------------
@@ -332,9 +325,12 @@ class FakeUI:
     1024-byte u8g2 page layout.
     """
 
-    def __init__(self, name: str = "Fakey", *, fork: str = "Official") -> None:
+    def __init__(
+        self, name: str = "Fakey", *, fork: str | None = None, profile: FirmwareProfile | None = None
+    ) -> None:
         self.name = name
-        self.fork = fork  # picks the keyboard layout like the real firmware fork
+        #: Decides the main menu, the keyboard and what the arrow keys do on a Send screen.
+        self.profile = profile if profile is not None else profile_for_fork(fork or "Official")
         #: Text the next keyboard opens with (like a suggested file name); "" = empty field.
         self.text_input_default = ""
         #: Ask "Discard?" on BACK in apps, like Sub-GHz Read with unsaved signals: BACK toggles
@@ -352,20 +348,32 @@ class FakeUI:
         #: Send / Save") an OK *press* transmits the recording (counted in :attr:`transmissions`).
         self.read_raw = False
         #: The app shows a saved Sub-GHz key (transmitter.c): a "Send" softkey right of centre
-        #: and no left softkey. An OK press transmits; on forks with custom buttons (anything but
-        #: "Official": Momentum, Unleashed, RogueMaster) an arrow press transmits too.
+        #: and no left softkey. An OK press transmits; on forks with custom buttons an arrow press
+        #: transmits too, if the key's protocol has them (:attr:`custom_btn_allowed`).
         self.transmitter = False
+        #: ``subghz_custom_btn_is_allowed()``: true for Princeton, KeeLoq and most rolling codes.
+        self.custom_btn_allowed = True
         #: Left edge of the "Send" label on the Read RAW idle screen (59 on the real firmware).
         self.send_label_x = 59
         self._pressed_at: dict[int, float] = {}
         self.reset()
 
     # ------------------------------------------------------------------ state
+    @property
+    def fork(self) -> str:
+        """``firmware_origin_fork`` of the profile; can be set like :attr:`FakeFlipper.fork`."""
+        return self.profile.origin_fork
+
+    @fork.setter
+    def fork(self, value: str) -> None:
+        self.profile = profile_for_fork(value)
+
     def reset(self) -> None:
         """Return to the boot state (desktop, unlocked, no app)."""
         self.screen: str = "desktop"
         self.menu_index: int = 0
         self.locked: bool = False
+        self.pin_locked: bool = False  # the lock needs the PIN: BACK x3 does not open it
         self.running_app: str | None = None
         self.app_title: str | None = None
         self.app_args: str = ""
@@ -383,6 +391,8 @@ class FakeUI:
         #: Read RAW state ("start", "rec", "idle") and how often OK transmitted in "idle".
         self.raw_state: str = "start"
         self.transmissions: int = 0
+        #: On the air now: from the press of the key to its release ("endless TX").
+        self.transmitting: bool = False
         #: A fixed 1024-byte frame shown instead of the rendered screen (e.g. a real crash screen).
         self.override_frame: bytes | None = None
 
@@ -404,6 +414,7 @@ class FakeUI:
 
     def exit_app(self) -> None:
         """Close the running app and return to the screen it was started from."""
+        self.transmitting = False
         self.running_app = None
         self.app_title = None
         self.app_args = ""
@@ -414,16 +425,10 @@ class FakeUI:
 
     def _open_text_input(self) -> None:
         self.screen = "text_input"
-        try:
-            from flipper_zero_mcp.keyboard import KeyboardModel, layout_for_fork
-        except Exception:  # keyboard module missing or broken: keep the fake importable
-            logger.warning("flipper_zero_mcp.keyboard unavailable; text input screen is inert", exc_info=True)
-            self.keyboard = None
-            return
         # Like the NFC / 125 kHz RFID "Name the card" dialogs: char[22] (NFC_NAME_SIZE,
         # LFRFID_KEY_NAME_SIZE), so at most 21 characters; extra ones are dropped silently.
-        self.keyboard = KeyboardModel(
-            self.text_input_default, buffer_size=TEXT_INPUT_BUFFER_SIZE, layout=layout_for_fork(self.fork)
+        self.keyboard = FakeTextInput(
+            self.text_input_default, profile=self.profile, buffer_size=TEXT_INPUT_BUFFER_SIZE
         )
 
     # ------------------------------------------------------------------ input
@@ -432,17 +437,19 @@ class FakeUI:
         bit = 1 << key
         if type_ == _RELEASE:
             self.ongoing_input &= ~bit
+            if KEY_NAMES[key] == "ok" or (KEY_NAMES[key] != "back" and self._arrows_send):
+                self.transmitting = False  # SubGhzCustomEventViewTransmitterSendStop
             return False
         if type_ == _PRESS:
             self.ongoing_input |= bit
             self._pressed_at[key] = time.monotonic()
             if self._read_raw_active() and KEY_NAMES[key] == "ok" and self.raw_state == "idle":
-                self.transmissions += 1  # SubGhzCustomEventViewReadRAWSendStart on InputTypePress
+                self._transmit()  # SubGhzCustomEventViewReadRAWSendStart on InputTypePress
                 return True
             if self._transmitter_active() and (
-                KEY_NAMES[key] == "ok" or (KEY_NAMES[key] != "back" and self.fork != "Official")
+                KEY_NAMES[key] == "ok" or (KEY_NAMES[key] != "back" and self._arrows_send)
             ):
-                self.transmissions += 1  # SubGhzCustomEventViewTransmitterSendStart on InputTypePress
+                self._transmit()  # SubGhzCustomEventViewTransmitterSendStart on InputTypePress
                 return True
             return False
         if self.game_app and self.screen == "app" and time.monotonic() - self._pressed_at.get(key, 0) < _GAME_FRAME_S:
@@ -459,8 +466,36 @@ class FakeUI:
         handler(name, kind)
         return True
 
+    def ascii(self, value: int) -> bool:
+        """Deliver one ASCII event (gui.c, view_dispatcher.c); return True if the screen needs a redraw.
+
+        A view that does not take it gets the matching key instead: ENTER = OK, BS and ESC = BACK,
+        DC1-DC4 = the arrows. Anything else is lost.
+        """
+        if self.screen == "text_input" and not self.locked and self.keyboard.ascii(value):
+            self._after_keyboard()
+            return True
+        key = {0x0D: "ok", 0x08: "back", 0x1B: "back", 0x11: "up", 0x12: "down", 0x13: "right", 0x14: "left"}.get(value)
+        if key is None:
+            return False
+        return any([self.input(KEY_NAMES.index(key), type_) for type_ in (_PRESS, _SHORT, _RELEASE)])
+
+    def release_keys(self) -> None:
+        """Release every key still held (``rpc_system_gui_free`` when the RPC session ends)."""
+        for key in range(len(KEY_NAMES)):
+            if self.ongoing_input & 1 << key:
+                self.input(key, _RELEASE)
+
+    @property
+    def _arrows_send(self) -> bool:
+        return self.profile.custom_buttons and self.custom_btn_allowed
+
+    def _transmit(self) -> None:
+        self.transmissions += 1
+        self.transmitting = True
+
     def _input_locked(self, key: str, kind: str) -> bool:
-        if key == "back" and kind == "short":
+        if key == "back" and kind == "short" and not self.pin_locked:
             self._back_count += 1
             if self._back_count >= 3:
                 self._back_count = 0
@@ -476,18 +511,31 @@ class FakeUI:
     def _input_menu(self, key: str, kind: str) -> None:
         if kind not in ("short", "repeat", "long"):
             return
-        if key == "up":
-            self.menu_index = (self.menu_index - 1) % len(MENU_ITEMS)
-        elif key == "down":
-            self.menu_index = (self.menu_index + 1) % len(MENU_ITEMS)
+        items = self.profile.main_menu
+        if key in ("up", "down", "left", "right"):
+            self.menu_index = self._menu_move(key, len(items))
         elif key == "ok" and kind == "short":
-            item = MENU_ITEMS[self.menu_index]
+            item = items[self.menu_index]
             if item == "Settings":
                 self._open_text_input()
             else:
                 self.start_app(item)
         elif key == "back" and kind == "short":
             self.screen = "desktop"
+
+    def _menu_move(self, key: str, count: int) -> int:
+        """New menu position (menu.c: ``menu_process_up`` ... for the default style of the profile)."""
+        pos, style = self.menu_index, self.profile.menu_style
+        if style == "wii":  # columns of two; the last item of an odd menu stands alone
+            if key in ("up", "down"):
+                return pos - 1 if pos % 2 or (pos == count - 1 and count % 2) else pos + 1
+            if key == "left":
+                return pos - 2 if pos >= 2 else count - 1 if count % 2 else count - 2 + pos % 2
+            if count % 2:
+                return 0 if pos == count - 1 else min(pos + 2, count - 1)
+            return pos + 2 if pos + 2 < count else pos % 2
+        back, forward = ("left", "right") if style == "dsi" else ("up", "down")
+        return (pos + (key == forward) - (key == back)) % count
 
     def _read_raw_active(self) -> bool:
         return self.read_raw and self.screen == "app" and not self.locked and self.pairing_code is None
@@ -517,13 +565,12 @@ class FakeUI:
             self.screen = "app"
 
     def _input_text_input(self, key: str, kind: str) -> None:
+        self.keyboard.press(key, kind)
+        self._after_keyboard()
+
+    def _after_keyboard(self) -> None:
         kb = self.keyboard
-        if kb is None:
-            if key == "back" and kind == "short":
-                self.screen = "menu"
-            return
-        kb.press(key, kind)
-        if getattr(kb, "cancelled", False):
+        if kb.cancelled:
             self.keyboard = None
             self.screen = "menu"
         elif kb.entered:
@@ -543,11 +590,12 @@ class FakeUI:
         if self.screen == "desktop":
             return [self.name, "Desktop", "OK: menu"]
         if self.screen == "menu":
-            first = max(0, min(self.menu_index - 2, len(MENU_ITEMS) - 5))
+            items = self.profile.main_menu
+            first = max(0, min(self.menu_index - 2, len(items) - 5))
             out = []
             for i in range(first, first + 5):
                 mark = ">" if i == self.menu_index else " "
-                out.append(f"{mark} {MENU_ITEMS[i]}")
+                out.append(f"{mark} {items[i]}")
             return out
         if self.screen == "app":
             out = [self.app_title or "?"]
@@ -565,10 +613,7 @@ class FakeUI:
                 out = out[:4]  # the softkey bar covers the bottom
             return out
         if self.screen == "text_input":
-            kb = self.keyboard
-            if kb is None:
-                return ["Text input", "(no keyboard)"]
-            return ["> " + kb.text + "_"]
+            return ["> " + self.keyboard.text + "_"]
         if self.screen == "text_result":
             return ["Saved:", self.entered_text or ""]
         if self.screen == "exit_dialog":
@@ -585,11 +630,10 @@ class FakeUI:
         if self.pairing_code is not None:
             self._render_pairing_code(img, draw, font)
             return img
-        if self.screen == "text_input" and not self.locked and self.keyboard is not None:
-            self._render_keyboard(draw, font)
+        if self.screen == "text_input" and not self.locked:
+            self._render_keyboard(img)
             return img
-        for i, line in enumerate(self.lines()[:6]):
-            draw.text((1, i * 11), line, font=font, fill=1)
+        self._blit(img, draw_lines(self.lines()[:6], menu=self.screen == "menu" and not self.locked))
         if self.screen in ("menu", "app") and not self.locked:
             # Real app screens differ from the desktop by far more pixels than a few words of text.
             draw.rectangle((0, 0, 127, 63), outline=1)
@@ -636,26 +680,29 @@ class FakeUI:
             x += len(glyph[0]) + 1
         draw.text((2, 52), "< Quit", font=font, fill=1)
 
-    def _render_keyboard(self, draw: Any, font: Any) -> None:
+    def _render_keyboard(self, img: Any) -> None:
+        """The keyboard as the firmware draws it, pixel for pixel (:mod:`flipper_zero_mcp.testing.draw`)."""
         kb = self.keyboard
-        text = kb.text
-        visible = text[-19:]
-        draw.text((1, 0), "> " + visible, font=font, fill=1)
-        # cursor bar right after the text
-        cx = 1 + 6 * (2 + len(visible))
-        draw.line((cx, 1, cx, 9), fill=1)
-        draw.line((0, 12, 127, 12), fill=1)
-        sel_row, sel_col = kb.cursor
-        for r, row in enumerate(kb.layout.rows):
-            y = 16 + r * 16
-            for c, key in enumerate(row):
-                label = {"ENTER": ">", "BACKSPACE": "<", "SWITCH": "^"}.get(key, key)
-                x = 1 + c * 9
-                if (r, c) == (sel_row, sel_col):
-                    draw.rectangle((x - 1, y - 1, x + 7, y + 11), fill=1)
-                    draw.text((x + 1, y), label, font=font, fill=0)
-                else:
-                    draw.text((x + 1, y), label, font=font, fill=1)
+        real = isinstance(kb, FakeTextInput)  # tests may set a KeyboardModel
+        grid = draw_text_keyboard(
+            kb.rows if real else kb.layout.rows,
+            kb.text,
+            cursor=None if (kb.caret_mode if real else kb.cursor_select) else kb.cursor,
+            caret=kb.caret,
+            highlighted=kb.clear_default_text,
+            header="Name the file",
+            official=self.profile.name == "official",
+        )
+        if real and kb.validator_message:
+            draw_message(grid, "This name exists!")
+        self._blit(img, grid)
+
+    @staticmethod
+    def _blit(img: Any, grid: list[list[bool]]) -> None:
+        for y, row in enumerate(grid):
+            for x, black in enumerate(row):
+                if black:
+                    img.putpixel((x, y), 1)
 
     def frame_bytes(self) -> bytes:
         """Current screen as 1024 bytes in u8g2 page format."""
@@ -671,56 +718,75 @@ class FakeUI:
 # device info tables
 
 
-def _info_entries(name: str, sep: str, fork: str = "Official") -> list[tuple[str, str]]:
-    """furi_hal_info_get() equivalent (keys joined with ``sep``)."""
-    if sep == ".":
-        head: list[tuple[tuple[str, ...], str]] = [(("format", "major"), "3"), (("format", "minor"), "3")]
-        region: list[tuple[tuple[str, ...], str]] = [(("hardware", "region", "builtin"), "0")]
-        commit: tuple[str, ...] = ("firmware", "commit", "hash")
-        branch: tuple[str, ...] = ("firmware", "branch", "name")
-    else:
-        head = [(("device", "info", "major"), "2"), (("device", "info", "minor"), "4")]
-        region = [(("hardware", "region"), "0")]
-        # The legacy format names the commit and the branch without the ".hash" / ".name" leaf.
-        commit = ("firmware", "commit")
-        branch = ("firmware", "branch")
-    body: list[tuple[tuple[str, ...], str]] = [
-        (("hardware", "model"), "Flipper Zero"),
-        (("hardware", "uid"), "0123456789ABCDEF"),
-        (("hardware", "otp", "ver"), "2"),
-        (("hardware", "timestamp"), "1600000000"),
-        (("hardware", "ver"), "12"),
-        (("hardware", "target"), "7"),
-        (("hardware", "body"), "9"),
-        (("hardware", "connect"), "6"),
-        (("hardware", "display"), "1"),
-        (("hardware", "color"), "1"),
-        *region,
-        (("hardware", "region", "provisioned"), "EU"),
-        (("hardware", "name"), name),
-        (commit, "deadbeef"),
-        (("firmware", "commit", "dirty"), "false"),
-        (branch, "fake"),
-        (("firmware", "branch", "num"), "0"),
-        (("firmware", "version"), "0.0"),
-        (("firmware", "build", "date"), "01-01-2026"),
-        (("firmware", "target"), "7"),
-        (("firmware", "api", "major"), "87"),
-        (("firmware", "api", "minor"), "1"),
-        (("firmware", "origin", "fork"), fork),
-        (("firmware", "origin", "git"), "https://github.com/flipperdevices/flipperzero-firmware"),
-        (("radio", "alive"), "true"),
-        (("radio", "mode"), "Stack"),
-        (("radio", "stack", "major"), "1"),
-        (("radio", "stack", "minor"), "20"),
-        (("radio", "ble", "mac"), "80E1261234AB"),
-        (("enclave", "valid"), "true"),
-        (("system", "debug"), "0"),
-        (("system", "lock"), "0"),
-        (("protobuf", "version", "major"), "0"),
-        (("protobuf", "version", "minor"), "25"),
+def _info_entries(
+    name: str, sep: str, profile: FirmwareProfile = DEFAULT, *, lock_flag: bool = False
+) -> list[tuple[str, str]]:
+    """furi_hal_info_get(): the 60 properties in the firmware's order, keys joined with ``sep``."""
+    dotted = sep == "."
+    body: list[tuple[str, str]] = [
+        ("format major" if dotted else "device info major", "3" if dotted else "2"),
+        ("format minor" if dotted else "device info minor", "3" if dotted else "4"),
+        ("hardware model", "Flipper Zero"),
+        ("hardware uid", "0123456789ABCDEF"),
+        ("hardware otp ver", "2"),
+        ("hardware timestamp", "1600000000"),
+        ("hardware ver", "12"),
+        ("hardware target", "7"),
+        ("hardware body", "9"),
+        ("hardware connect", "6"),
+        ("hardware display", "1"),
+        ("hardware color", "1"),
+        # The legacy format names region, commit and branch without a leaf.
+        ("hardware region builtin" if dotted else "hardware region", "0"),
+        ("hardware region provisioned", "EU"),
+        ("hardware name", name),
+        ("firmware commit hash" if dotted else "firmware commit", profile.commit),
+        ("firmware commit dirty", "false"),
+        ("firmware branch name" if dotted else "firmware branch", profile.branch),
+        ("firmware branch num", "0"),
+        ("firmware version", profile.version),
+        ("firmware build date", profile.build_date),
+        ("firmware target", "7"),
+        ("firmware api major", str(profile.api[0])),
+        ("firmware api minor", str(profile.api[1])),
+        ("firmware origin fork", profile.origin_fork),
+        ("firmware origin git", profile.origin_git),
+        ("radio alive", "true"),
+        ("radio mode", "Stack"),
+        ("radio fus major", "1"),
+        ("radio fus minor", "2"),
+        ("radio fus sub", "0"),
+        ("radio fus sram2b", "16K"),
+        ("radio fus sram2a", "0K"),
+        ("radio fus flash", "24K"),
+        ("radio stack type", "3"),
+        ("radio stack major", "1"),
+        ("radio stack minor", "20"),
+        ("radio stack sub", "0"),
+        ("radio stack branch", "0"),
+        ("radio stack release", "1"),
+        ("radio stack sram2b", "18K"),
+        ("radio stack sram2a", "11K"),
+        ("radio stack sram1", "0K"),
+        ("radio stack flash", "168K"),
+        ("radio ble mac", "80E1261234AB"),
+        ("enclave keys valid" if dotted else "enclave valid keys", "10"),
+        ("enclave valid", "true"),
+        ("system debug", "0"),
+        ("system lock", "1" if lock_flag else "0"),
+        ("system orient", "0"),
+        ("system sleep legacy", "0"),
+        ("system stealth", "0"),
+        ("system heap track", "0"),
+        ("system boot", "0"),
+        ("system locale time", "0"),
+        ("system locale date", "0"),
+        ("system locale unit", "0"),
+        ("system log level", "0"),
+        ("protobuf version major", str(profile.protobuf[0])),
+        ("protobuf version minor", str(profile.protobuf[1])),
     ]
-    return [(sep.join(k), v) for k, v in head + body]
+    return [(key.replace(" ", sep), value) for key, value in body]
 
 
 def _power_entries(sep: str) -> list[tuple[str, str]]:
@@ -772,11 +838,19 @@ class FakeFlipper:
         split_reads: If True, :meth:`read` returns at most one byte per call (stress-tests
             stream reassembly).
         response_delay: Extra seconds before each RPC request is handled ("slow device").
+        profile: Firmware to simulate, one of
+            :data:`~flipper_zero_mcp.testing.firmware_profiles.PROFILES`; the default is
+            :data:`~flipper_zero_mcp.testing.firmware_profiles.DEFAULT`.
+        fork: Shortcut for a profile, e.g. ``"Momentum"``, with the default main menu; see
+            :func:`~flipper_zero_mcp.testing.firmware_profiles.profile_for_fork`.
+        sd_present: False = no SD card: the CLI commands and apps on it are missing (most of the CLI
+            on Momentum and RogueMaster) and ``/ext`` is not ready.
 
     Assertion state: :attr:`fs`, :attr:`ui`, :attr:`received_inputs`, :attr:`cli_history`,
     :attr:`rpc_requests`, :attr:`locked`, :attr:`running_app`, :attr:`crashes`,
-    :attr:`reboots`, :attr:`frames_sent`. Fault injection: :meth:`disconnect`,
-    :meth:`pin_lock`, :meth:`reconnect`, :meth:`lock`.
+    :attr:`reboots`, :attr:`frames_sent`, :attr:`subghz_sent_keys`, :attr:`app_transmissions`,
+    :attr:`FakeUI.transmissions`. Fault injection: :meth:`disconnect`, :meth:`pin_lock`,
+    :meth:`reconnect`, :meth:`lock`, :meth:`crash`.
     """
 
     def __init__(
@@ -786,10 +860,15 @@ class FakeFlipper:
         motd_delay: float = 0.0,
         split_reads: bool = False,
         response_delay: float = 0.0,
-        fork: str = "Official",
+        fork: str | None = None,
+        profile: FirmwareProfile | None = None,
+        sd_present: bool = True,
     ) -> None:
+        if profile is not None and fork is not None:
+            raise ValueError("pass profile or fork, not both")
         self.name = name
-        self.fork = fork  # firmware_origin_fork; also picks the on-screen keyboard layout
+        self.profile = profile if profile is not None else profile_for_fork(fork or "Official")
+        self.sd_present = sd_present
         self.port = "fake"
         self.motd_delay = motd_delay
         self.split_reads = split_reads
@@ -835,11 +914,12 @@ class FakeFlipper:
         # assertion state
         self.fs: dict[str, bytes | None] = {}
         self.mtimes: dict[str, int] = {}
-        self.ui = FakeUI(name, fork=fork)
+        self.ui = FakeUI(name, profile=self.profile)
         self.subghz_tx: list[tuple[str, int, int]] = []  # (path, repeat, device) per tx_from_file
         #: Device the radio really used per tx_from_file (1 falls back to 0 without a module).
         self.subghz_tx_radio: list[int] = []
-        #: Princeton key actually sent per tx_from_file of a key file (hex, e.g. "5555C0").
+        #: Key actually sent per tx_from_file of a key file (hex): the last 3 bytes for Princeton
+        #: (e.g. "5555C0"), all 8 for a rolling code.
         self.subghz_sent_keys: list[str] = []
         #: An external CC1101 module is plugged into GPIO.
         self.subghz_ext_module = False
@@ -854,6 +934,8 @@ class FakeFlipper:
         #: Status app_start answers instead of starting (16 = ERROR_APP_CANT_START, e.g. out of memory).
         self.app_start_status: int | None = None
         self.received_inputs: list[tuple[int, int]] = []
+        #: Values of the ASCII events received (Momentum, RogueMaster).
+        self.received_ascii: list[int] = []
         self.cli_history: list[str] = []
         self.rpc_requests: list[flipper_pb2.Main] = []
         self.crashes: list[str] = []
@@ -872,6 +954,10 @@ class FakeFlipper:
         self.gpio_levels: list[int] = [0] * _GPIO_PINS
         self.otg = False
         self.app_error: tuple[int, str] = (0, "")
+        #: The Sub-GHz or Infrared app in RPC mode is sending, and how often it started to.
+        self.app_transmitting = False
+        self.app_transmissions = 0
+        self._crash_due: tuple[float, str] | None = None
         self.app_data: list[bytes] = []
         self._rtc_base = _dt.datetime(2026, 1, 1, 12, 0, 0)
         self._rtc_weekday = self._rtc_base.isoweekday()
@@ -997,9 +1083,7 @@ class FakeFlipper:
 
     def pin_lock(self) -> None:
         """PIN lock: the desktop locks and USB CDC is disabled (port vanishes)."""
-        with self._cond:
-            self.ui.locked = True
-            self.disconnect()
+        self.lock(pin=True)
 
     def reconnect(self) -> None:
         """Undo :meth:`disconnect`/:meth:`pin_lock`; the host must re-open (DTR cycle).
@@ -1011,7 +1095,7 @@ class FakeFlipper:
             if self._unplugged and self.is_open:
                 self._stale_handle = True
             self._unplugged = False
-            self.ui.locked = False
+            self.ui.locked = self.ui.pin_locked = False
 
     def show_pairing_code(self, code: str | None) -> None:
         """Show (``"123456"``) or hide (``None``) the Bluetooth "Pairing code" screen."""
@@ -1025,10 +1109,23 @@ class FakeFlipper:
             self.ui.override_frame = data
             self._redraw()
 
-    def lock(self) -> None:
-        """Lock the desktop without PIN (USB stays alive), as auto-lock would."""
+    def lock(self, *, pin: bool = False) -> None:
+        """Lock the desktop as auto-lock would: without a PIN (USB stays alive) or with one.
+
+        A PIN lock turns the USB CLI off, so the port vanishes until :meth:`reconnect`. A Bluetooth
+        session goes on; for the forks that close it use ``FakeBlePeripheral.pin_lock``.
+        """
         with self._cond:
+            self.ui.pin_locked = pin
             self._set_locked(True)
+            if pin and self.rpc_owner == "usb":
+                self.disconnect()
+
+    def crash(self, reason: str = "furi_check failed") -> None:
+        """The firmware crashes: the Flipper reboots, the port is gone until re-opened."""
+        with self._cond:
+            self.crashes.append(reason)
+            self._vanish(f"crash: {reason}")
 
     def start_app_animation(self, period: float = 0.1) -> None:
         """Animate the app screen: redraw it every ``period`` s while it is shown."""
@@ -1139,6 +1236,17 @@ class FakeFlipper:
 
     # ================================================================== assertion helpers
     @property
+    def fork(self) -> str:
+        """``firmware_origin_fork``; setting it switches the profile (see ``profile_for_fork``)."""
+        return self.profile.origin_fork
+
+    @fork.setter
+    def fork(self, value: str) -> None:
+        with self._cond:
+            self.profile = self.ui.profile = profile_for_fork(value)
+            self._install_stock_apps()
+
+    @property
     def locked(self) -> bool:
         """Desktop lock state."""
         return self.ui.locked
@@ -1216,6 +1324,8 @@ class FakeFlipper:
 
     def _boot(self) -> None:
         self.ui.reset()
+        self.app_transmitting = False
+        self._crash_due = None
         self._boot_mono = time.monotonic()
         self._reset_rpc_state()
         self.gpio_modes = [None] * _GPIO_PINS
@@ -1273,15 +1383,20 @@ class FakeFlipper:
                     except Exception:  # never let the device thread die
                         logger.exception("fake: error while processing %r", chunk[:32])
                     continue
-                waits = [t for t in (self._motd_due, self._log_next) if t is not None]
+                crash_at = self._crash_due[0] if self._crash_due is not None else None
+                waits = [t for t in (self._motd_due, self._log_next, crash_at) if t is not None]
                 timeout = max(0.0, min(waits) - now) if waits else 0.5
                 self._cond.wait(timeout)
 
     def _run_timers(self, now: float) -> None:
+        if self._crash_due is not None and now >= self._crash_due[0]:
+            reason, self._crash_due = self._crash_due[1], None
+            if self.ui.rpc_app:  # else the app was closed before its next tick
+                self.crash(reason)
         if self._motd_due is not None and now >= self._motd_due:
             self._motd_due = None
             if self._mode == "booting":
-                self._emit(MOTD + PROMPT)
+                self._emit(self.profile.motd + PROMPT)
                 self._mode = "cli"
         if self._log_next is not None and now >= self._log_next:
             if self._mode == "log":
@@ -1318,6 +1433,11 @@ class FakeFlipper:
     # ================================================================== CLI
     def _cli_byte(self, byte: int) -> None:
         mode = self._mode
+        if mode == "wait_etx":
+            if byte == 0x03:
+                self._mode = "cli"
+                self._emit(PROMPT)
+            return
         if mode == "nfc_wait":
             # scanner without a tag / field / emulate: cli_is_pipe_broken_or_is_etx_next_char()
             if byte == 0x03:
@@ -1389,18 +1509,20 @@ class FakeFlipper:
         if " " in line.lstrip():
             return  # argument completion is not modelled
         prefix = line.strip()
-        variants = sorted(name for name in self._command_handlers() if name.startswith(prefix))
+        variants = sorted(name for name in self._cli_commands() if name.startswith(prefix))
         if len(variants) == 1 and variants[0] != prefix:
             completed = variants[0]
             self._line = bytearray(completed.encode("ascii"))
             self._emit(completed[len(prefix) :].encode("ascii"))
 
     def _command_handlers(self) -> dict[str, Callable[[str], None]]:
+        """The commands that are modelled; :meth:`_cli_commands` has those that exist."""
         return {
             "!": self._cmd_device_info,
             "device_info": self._cmd_device_info,
             "info": self._cmd_info,
             "uptime": self._cmd_uptime,
+            "top": self._cmd_top,
             "date": self._cmd_date,
             "free": self._cmd_free,
             "loader": self._cmd_loader,
@@ -1409,24 +1531,57 @@ class FakeFlipper:
             "input": self._cmd_input,
             "help": self._cmd_help,
             "?": self._cmd_help,
+            "reload_ext_cmds": lambda _args: self._emit_text("OK!"),
             "factory_reset": self._cmd_factory_reset,
             "start_rpc_session": self._cmd_start_rpc,
             "power": self._cmd_power,
-            "vibro": self._cmd_simple_locking,
-            "led": self._cmd_simple_locking,
+            "vibro": lambda _args: None,
+            "led": lambda _args: None,
             "exit": self._cmd_exit,
             "subghz": self._cmd_subghz,
             "nfc": self._cmd_nfc,
         }
 
+    def _cli_commands(self) -> list[str]:
+        """The command registry of this firmware, sorted as ``help`` prints it."""
+        external = self.profile.cli_external if self.sd_present else ()
+        return sorted({*self.profile.cli_internal, *external})
+
     def _run_command(self, line: str) -> None:
+        """``cli_shell_execute_command``."""
         cmd, _, args = line.partition(" ")
-        args = args.strip()
+        if cmd not in self._cli_commands():
+            hint = self._similar_command(cmd) if self.profile.cli_suggests_similar else None
+            text = "try `help`" if hint is None else f"did you mean `{hint}`? Use `help` to list all available commands"
+            self._emit_text(f"\x1b[31mcould not find command `{cmd}`, {text}\x1b[0m")
+            return
+        if cmd in self.profile.cli_locking and self.ui.running_app is not None:
+            self._emit_text("\x1b[31mthis command cannot be run while an application is open\x1b[0m")
+            return
         handler = self._command_handlers().get(cmd)
         if handler is None:
-            self._emit_text(f"\x1b[31mcould not find command `{cmd}`, try `help`\x1b[0m")
+            self._emit_text(f"{cmd}: not modelled by the simulated Flipper\r\n")
             return
-        handler(args)
+        handler(args.strip())
+
+    def _similar_command(self, name: str) -> str | None:
+        """``cli_shell_find_similar_command``: characters that differ plus the length difference."""
+        best, limit = None, (len(name) + 1) // 2
+        for command in self._cli_commands():
+            distance = sum(a != b for a, b in zip(name, command)) + abs(len(name) - len(command))
+            if distance <= limit:
+                best, limit = command, distance - 1
+        return best
+
+    @staticmethod
+    def _read_quoted(text: str) -> tuple[str, str]:
+        """``args_read_probably_quoted_string_and_trim``: ``(first word or "quoted part", rest)``."""
+        text = text.strip()
+        if text.startswith('"') and '"' in text[1:]:
+            word, _, rest = text[1:].partition('"')
+        else:
+            word, _, rest = text.partition(" ")
+        return word, rest.strip()
 
     # ------------------------------------------------------------------ NFC CLI subshell
     @staticmethod
@@ -1568,6 +1723,9 @@ class FakeFlipper:
         """``rx <freq> <device>`` and ``tx_from_file <path> <repeat> <device>`` (Momentum output)."""
         sub, _, rest = args.partition(" ")
         parts = rest.split()
+        if sub == "tx_from_file" and self.profile.tx_path_quotes:
+            quoted, rest = self._read_quoted(rest)
+            parts = [quoted, *rest.split()]
         if sub == "rx":
             freq = int(parts[0]) if parts else 433920000
             device = int(parts[1]) if len(parts) > 1 else 0
@@ -1577,13 +1735,19 @@ class FakeFlipper:
             if self.subghz_rx_key is not None:
                 key = self.subghz_rx_key
                 self._emit_text(f"Princeton 24bit\r\nKey:0x00{key}\r\n")
-                if self.fork in ("Momentum", "Unleashed") and self.subghz_custom_btn is None:
+                if self.profile.custom_buttons and self.subghz_custom_btn is None:
                     self.subghz_custom_btn = key[-2:]
             self._subghz_rx_packets = 0 if self.subghz_rx_key is None else 1
             self._mode = "subghz_rx"
             return
         if sub != "tx_from_file":
             self._emit_text("Usage:\r\nsubghz <cmd> <args>\r\n")
+            return
+        if not all(word.isdigit() for word in parts[1:3]):  # e.g. a quoted path that is not unquoted
+            self._emit_text(
+                f"subghz tx_from_file:: illegal option -- {' '.join(parts[1:])}\r\nusage: subghz tx_from_file: "
+                "<file_name: path_file> <Repeat count> <Device: 0 - CC1101_INT, 1 - CC1101_EXT>"
+            )
             return
         path = parts[0] if parts else "/ext/subghz/test.sub"
         repeat = int(parts[1]) if len(parts) > 1 else 10
@@ -1607,6 +1771,14 @@ class FakeFlipper:
                     self.fs[path] = text.replace(f"Key: {old}", f"Key: {new}").encode()
                     self._touch(path)
                 self.subghz_sent_keys.append(key.upper())
+            elif proto in self.profile.rolling_protocols and "Key" in fields:
+                # keeloq.c: cnt++ and flipper_format_update_hex("Key") on the opened file. The real
+                # counter is encrypted into the hopping part; here it is the plain last two bytes.
+                raw = bytes.fromhex(fields["Key"])
+                raw = raw[:-2] + ((int.from_bytes(raw[-2:], "big") + 1) & 0xFFFF).to_bytes(2, "big")
+                self.fs[path] = text.replace(f"Key: {fields['Key']}", f"Key: {raw.hex(' ').upper()}").encode()
+                self._touch(path)
+                self.subghz_sent_keys.append(raw.hex().upper())
             self.subghz_tx.append((path, repeat, device))
             self.subghz_tx_radio.append(1 if device == 1 and self.subghz_ext_module else 0)
             self._emit_text(
@@ -1616,13 +1788,16 @@ class FakeFlipper:
         finally:
             self.subghz_custom_btn = None  # subghz_custom_btns_reset() at the end, on every path
 
+    def _device_info(self, sep: str) -> list[tuple[str, str]]:
+        return _info_entries(self.name, sep, self.profile, lock_flag=self.lock_flag)
+
     def _cmd_device_info(self, _args: str) -> None:
-        for key, value in _info_entries(self.name, "_", self.fork):
+        for key, value in self._device_info("_"):
             self._emit_text(f"{key:<30}: {value}\r\n")
 
     def _cmd_info(self, args: str) -> None:
         if args == "device":
-            entries = _info_entries(self.name, ".", self.fork)
+            entries = self._device_info(".")
         elif args == "power":
             entries = _power_entries(".")
         elif args == "power_debug":
@@ -1633,9 +1808,25 @@ class FakeFlipper:
         for key, value in entries:
             self._emit_text(f"{key:<30}: {value}\r\n")
 
-    def _cmd_uptime(self, _args: str) -> None:
+    def _uptime(self) -> str:
         s = int(time.monotonic() - self._boot_mono)
-        self._emit_text(f"Uptime: {s // 3600}h{s // 60 % 60}m{s % 60}s")
+        return f"Uptime: {s // 3600}h{s // 60 % 60}m{s % 60}s"
+
+    def _cmd_uptime(self, _args: str) -> None:
+        self._emit_text(self._uptime())
+
+    def _cmd_top(self, args: str) -> None:
+        """``top [interval]``: once with interval 0, else again and again until Ctrl+C (shown once)."""
+        if args != "0":
+            self._emit_text("\x1b[1;1H")
+        self._emit_text(
+            f"Threads: 24, ISR Time: 0.12%, {self._uptime()}\x1b[0K\r\n"
+            "Heap: total 186112, free 154320, minimum 148224, max block 151552\x1b[0K\r\n\x1b[0K\r\n"
+            "AppID             Name                 State       Prio  Stack start  Stack  Stack Min    Heap  %CPU"
+            "\x1b[0K\r\n"
+        )
+        if args != "0":
+            self._mode = "wait_etx"
 
     def _cmd_date(self, args: str) -> None:
         if not args:
@@ -1664,12 +1855,8 @@ class FakeFlipper:
         sub, _, rest = args.partition(" ")
         rest = rest.strip()
         if sub == "list":
-            self._emit_text("Apps:\r\n")
-            for name in SYSTEM_APPS:
-                self._emit_text(f"\t{name}\r\n")
-            self._emit_text("Settings:\r\n")
-            for name in SETTINGS_APPS:
-                self._emit_text(f"\t{name}\r\n")
+            for heading, names in self.profile.loader_list:
+                self._emit_text(heading + "\r\n" + "".join(f"\t{name}\r\n" for name in names))
         elif sub == "info":
             if self.ui.running_app:
                 self._emit_text(f'Application "{self.ui.running_app}" is running\r\n')
@@ -1683,14 +1870,12 @@ class FakeFlipper:
                 self._exit_app()
                 self._emit_text(f'Application "{app}" was closed\r\n')
         elif sub == "open":
-            try:
-                parts = shlex.split(rest)
-            except ValueError:
-                parts = rest.split()
-            if not parts:
+            name, app_args = self._read_quoted(rest)
+            if not name:
                 self._emit_text("No application provided\r\n")
                 return
-            name, app_args = parts[0], " ".join(parts[1:])
+            if app_args.startswith('"') and self.profile.loader_open_unquotes_args:
+                app_args = " ".join(filter(None, self._read_quoted(app_args)))
             status, message = self._loader_start(name, app_args, rpc=False)
             if status != OK:
                 self._emit_text(message + "\r\n")
@@ -1718,12 +1903,7 @@ class FakeFlipper:
         self._ui_input(key, type_)
 
     def _cmd_help(self, _args: str) -> None:
-        names = sorted(
-            [
-                "!", "?", "date", "device_info", "exit", "factory_reset", "free", "help", "info", "input",
-                "led", "loader", "log", "power", "start_rpc_session", "storage", "uptime", "vibro",
-            ]
-        )
+        names = self._cli_commands()
         self._emit_text("Available commands:\r\n\x1b[32m")
         for i in range(0, len(names), 3):
             row = "".join(f"{n:<30}" for n in names[i : i + 3])
@@ -1748,6 +1928,9 @@ class FakeFlipper:
         self._mode = "yn"
 
     def _cmd_start_rpc(self, _args: str) -> None:
+        if self.ui.pin_locked and self.profile.pin_lock_blocks_rpc:
+            self._emit_text("Session start error")  # rpc_session_open() returned NULL (rpc_cli.c)
+            return
         self._mode = "rpc"
         self._rpc_buf.clear()
         self._reset_rpc_state()
@@ -1760,11 +1943,6 @@ class FakeFlipper:
             self._vanish(f"power {args}")
         else:
             self._emit_text("Usage:\r\npower <cmd> <args>\r\nCmd list:\r\n\toff\r\n\treboot\r\n\treboot2dfu\r\n\t5v <0 or 1>")
-
-    def _cmd_simple_locking(self, _args: str) -> None:
-        """Non-ParallelSafe commands (vibro, led): refused while an app runs."""
-        if self.ui.running_app is not None:
-            self._emit_text("\x1b[31mthis command cannot be run while an application is open\x1b[0m")
 
     def _cmd_exit(self, _args: str) -> None:
         self._mode = "dead"
@@ -1791,6 +1969,10 @@ class FakeFlipper:
 
         def err(status: int) -> None:
             self._emit_text(f"Storage error: {_FS_ERROR_DESC.get(status, 'internal error')}\r\n")
+
+        if not self.sd_present and (path == "/ext" or path.startswith("/ext/")):
+            err(ERROR_STORAGE_NOT_READY)
+            return
 
         if sub == "list":
             if path == "/":
@@ -1902,7 +2084,11 @@ class FakeFlipper:
         self._send(
             flipper_pb2.Main(
                 command_id=0,
-                gui_screen_frame=gui_pb2.ScreenFrame(data=self.ui.frame_bytes(), orientation=self.orientation),
+                gui_screen_frame=gui_pb2.ScreenFrame(
+                    data=self.ui.frame_bytes(),
+                    orientation=self.orientation,
+                    bg_color=0xFF8200 if self.profile.frame_colors else 0,  # rpc_color_bg, default orange
+                ),
             )
         )
 
@@ -1910,8 +2096,14 @@ class FakeFlipper:
         if self.ui.locked == value:
             return
         self.ui.locked = value
+        self.ui.pin_locked = self.ui.pin_locked and value
         self._redraw()
         self._desktop_status_changed()
+
+    @property
+    def lock_flag(self) -> bool:
+        """FuriHalRtcFlagLock: what ``desktop_is_locked`` and ``system_lock`` report."""
+        return self.locked and (self.ui.pin_locked or self.profile.no_pin_lock_sets_flag)
 
     def _desktop_status_changed(self) -> None:
         if self._desktop_subscribed and self._mode in ("rpc", "rpc_closing"):
@@ -1921,20 +2113,45 @@ class FakeFlipper:
         """loader_do_start_by_name(): returns (rpc status, CLI message)."""
         if self.ui.running_app is not None:
             return ERROR_APP_SYSTEM_LOCKED, f'Loader is locked, please close the "{self.ui.running_app}" first'
-        known = (
-            name in SETTINGS_APPS
-            or name in SYSTEM_APPS
-            or name == "Apps"
-            or name in MENU_EXTERNAL_APPS
-            or (name in self.fs and self.fs[name] is not None)
-        )
-        if not known:
-            return ERROR_INVALID_PARAMETERS, f'Application "{name}" not found'
+        if name != "Apps":
+            app = self._find_app(name)
+            if isinstance(app, tuple):
+                return app
+            name = app
         self.ui.start_app(name, args, rpc=rpc)
         self._redraw()
         return OK, ""
 
+    def _find_app(self, name: str) -> str | tuple[int, str]:
+        """Display name of the app the loader starts for ``name``, or ``(rpc status, CLI message)``.
+
+        Built-in apps go by display name or appid, those on the SD card by display name or path. A
+        ``.fap`` runs under the name in its manifest; one without a manifest keeps its path.
+        """
+        profile = self.profile
+        if profile.bad_usb_is_bad_kb and name.startswith("Bad USB"):
+            name = "Bad KB"
+        for display, appid in profile.internal_apps.items():
+            if name in (display, appid):
+                return display
+        path = profile.external_apps.get(name, name)
+        data = self.fs.get(path) if self.sd_present else None
+        if data is None:
+            return ERROR_INVALID_PARAMETERS, f'Application "{path}" not found'
+        manifest = fap_manifest(data)
+        if manifest is None:
+            return path
+        display, api = manifest
+        if api[0] != profile.api[0]:
+            if profile.fap_api_dialog:
+                # The RPC thread waits inside loader_start() for a button nobody can press over RPC.
+                self.rpc_hung = True
+                return ERROR_APP_CANT_START, "API Mismatch"
+            return ERROR_APP_CANT_START, f"Preload failed, {path}: API version mismatch"
+        return display
+
     def _exit_app(self) -> None:
+        self.app_transmitting = False
         was_rpc = self.ui.rpc_app
         self.ui.exit_app()
         self._redraw()
@@ -1956,14 +2173,15 @@ class FakeFlipper:
         self._rpc_buf = bytearray()
 
     def _close_rpc_session(self) -> None:
-        """rpc_session_close(): stream/VD/subscriptions end, keys released, RPC apps exit."""
+        """rpc_session_close(): stream/VD/subscriptions end, held keys are released, RPC apps exit."""
         self._streaming = False
         self._vd_active = False
         self._desktop_subscribed = False
         self._write_state = None
         self._rpc_buf.clear()
-        self.ui.ongoing_input = 0
+        self.ui.release_keys()
         if self.ui.rpc_app:
+            self.app_transmitting = False
             self.ui.exit_app()
 
     def _send(self, main: flipper_pb2.Main) -> None:
@@ -2013,6 +2231,9 @@ class FakeFlipper:
             if msg.WhichOneof("content") is None:
                 self._decode_error("no content")
                 return
+            if msg.WhichOneof("content") == "gui_send_ascii_event_request" and not self.profile.ascii_events:
+                self._decode_error("unknown field 100")
+                return
             overflow = self._static_string_overflow(msg)
             if overflow:
                 # nanopb pb_dec_string: "string overflow" -> the whole PB.Main fails to decode
@@ -2032,9 +2253,8 @@ class FakeFlipper:
             try:
                 self._dispatch(msg)
             except _Crash as exc:
-                self.crashes.append(str(exc))
                 logger.error("fake: firmware crash: %s", exc)
-                self._vanish(f"crash: {exc}")
+                self.crash(str(exc))
                 return
         if self._mode == "rpc_closing":
             # bytes after stop_session in the same chunk were fed to the dying session
@@ -2082,7 +2302,7 @@ class FakeFlipper:
         self._reply(req, system_ping_response=system_pb2.PingResponse(data=req.system_ping_request.data))
 
     def _rpc_system_device_info_request(self, req: flipper_pb2.Main) -> None:
-        entries = _info_entries(self.name, "_", self.fork)
+        entries = self._device_info("_")
         for i, (key, value) in enumerate(entries):
             self._reply(
                 req,
@@ -2105,7 +2325,7 @@ class FakeFlipper:
             raise _Crash("property_get with empty key (NULL string -> strlen hard fault)")
         top, _, sub = key.partition(".")
         if top == "devinfo":
-            entries = _info_entries(self.name, ".", self.fork)
+            entries = self._device_info(".")
         elif top == "pwrinfo":
             entries = _power_entries(".")
         elif top == "pwrdebug":
@@ -2119,7 +2339,8 @@ class FakeFlipper:
         self._reply(req)
 
     def _rpc_system_protobuf_version_request(self, req: flipper_pb2.Main) -> None:
-        self._reply(req, system_protobuf_version_response=system_pb2.ProtobufVersionResponse(major=0, minor=25))
+        major, minor = self.profile.protobuf
+        self._reply(req, system_protobuf_version_response=system_pb2.ProtobufVersionResponse(major=major, minor=minor))
 
     def _rpc_system_get_datetime_request(self, req: flipper_pb2.Main) -> None:
         dt, wd = self._now()
@@ -2268,15 +2489,21 @@ class FakeFlipper:
             self._reply(req, status)
             return
         data = self.fs[path] or b""
+        ranged = self.profile.ranged_reads
+        if ranged:
+            start, size = req.storage_read_request.offset, req.storage_read_request.size
+            data = data[start : start + size] if size else data[start:]
         if not data:
-            self._reply(req, storage_read_response=storage_pb2.ReadResponse(file=storage_pb2.File(data=b"")))
+            self._reply(
+                req, storage_read_response=storage_pb2.ReadResponse(file=storage_pb2.File(data=b""), ranged=ranged)
+            )
             return
         for off in range(0, len(data), _STORAGE_READ_CHUNK):
             chunk = data[off : off + _STORAGE_READ_CHUNK]
             self._reply(
                 req,
                 has_next=off + _STORAGE_READ_CHUNK < len(data),
-                storage_read_response=storage_pb2.ReadResponse(file=storage_pb2.File(data=chunk)),
+                storage_read_response=storage_pb2.ReadResponse(file=storage_pb2.File(data=chunk), ranged=ranged),
             )
 
     def _rpc_storage_write_request(self, req: flipper_pb2.Main) -> None:
@@ -2426,7 +2653,7 @@ class FakeFlipper:
             self._reply(req, ERROR_INVALID_PARAMETERS)
             return
         args = r.args
-        if args.startswith("RPC "):
+        if args.startswith("RPC ") and self.profile.forged_rpc_args_rejected:
             self._reply(req, ERROR_INVALID_PARAMETERS)  # looks like a forged internal pointer
             return
         rpc = args == "RPC"
@@ -2439,6 +2666,9 @@ class FakeFlipper:
         end = time.monotonic() + self.app_start_delay
         while (remaining := end - time.monotonic()) > 0 and not self._stop:
             self._cond.wait(remaining)  # frames still flow; other requests wait their turn
+        if self.rpc_hung:
+            self.ignored_requests += 1  # the loader's API dialog is up
+            return
         self._reply(req, status)
         if status == OK and rpc:
             # the app registers its RPC callback and announces itself with id 0
@@ -2486,19 +2716,40 @@ class FakeFlipper:
         if self._require_rpc_app(req):
             r = req.app_button_press_request
             self.ui.app_button = r.args or str(r.index)
+            self._app_transmit(True)
             self._reply(req)
             self._redraw()
 
     def _rpc_app_button_release_request(self, req: flipper_pb2.Main) -> None:
         if self._require_rpc_app(req):
             self.ui.app_button = None
+            if self.app_transmitting and self.ui.running_app == "Sub-GHz" and self.profile.subghz_rpc_double_confirm:
+                # The scene confirms now, and its tick handler again once the packet is out.
+                self._crash_due = (
+                    time.monotonic() + _DOUBLE_CONFIRM_S,
+                    "furi_check failed: rpc_app->last_command_id != 0 (rpc_app.c)",
+                )
+            self.app_transmitting = False
             self._reply(req)
             self._redraw()
 
     def _rpc_app_button_press_release_request(self, req: flipper_pb2.Main) -> None:
         if self._require_rpc_app(req):
+            if self.ui.running_app == "Sub-GHz":
+                if self.profile.subghz_rpc_press_release == "ignored":
+                    self.ignored_requests += 1  # the scene drops the event without a confirm
+                    return
+                self._app_transmit(True)  # nothing stops it but a release or the end of the app
+            else:
+                self._app_transmit(False)
             self._reply(req)
             self._redraw()
+
+    def _app_transmit(self, hold: bool) -> None:
+        """A button of the Sub-GHz or Infrared app in RPC mode sends, once or until the release."""
+        if self.ui.running_app in ("Sub-GHz", "Infrared"):
+            self.app_transmissions += 1
+            self.app_transmitting = hold
 
     def _rpc_app_get_error_request(self, req: flipper_pb2.Main) -> None:
         code, text = self.app_error
@@ -2531,6 +2782,19 @@ class FakeFlipper:
         self._reply(req)
         self._ui_input(r.key, r.type)
 
+    def _rpc_gui_send_ascii_event_request(self, req: flipper_pb2.Main) -> None:
+        value = req.gui_send_ascii_event_request.value
+        if value > 0xFF:
+            self._reply(req, ERROR_INVALID_PARAMETERS)
+            return
+        self.received_ascii.append(value)
+        self._reply(req)  # OK even if no view takes it
+        was_locked = self.ui.locked
+        if self.ui.ascii(value):
+            self._redraw()
+        if was_locked and not self.ui.locked:
+            self._desktop_status_changed()
+
     def _rpc_gui_start_virtual_display_request(self, req: flipper_pb2.Main) -> None:
         if self._vd_active:
             self._reply(req, ERROR_VIRTUAL_DISPLAY_ALREADY_STARTED)
@@ -2552,7 +2816,7 @@ class FakeFlipper:
 
     # ---- desktop
     def _rpc_desktop_is_locked_request(self, req: flipper_pb2.Main) -> None:
-        self._reply(req, OK if self.ui.locked else ERROR)
+        self._reply(req, OK if self.lock_flag else ERROR)
 
     def _rpc_desktop_unlock_request(self, req: flipper_pb2.Main) -> None:
         self._reply(req)
@@ -2664,6 +2928,7 @@ class FakeFlipper:
             "/ext/apps", "/ext/apps_data", "/ext/update",
         ):
             self.fs[d] = None
+        self._install_stock_apps()
         self.fs["/int/.desktop.settings"] = b"\x00" * 32
         self.fs["/ext/subghz/Garage.sub"] = (
             b"Filetype: Flipper SubGhz Key File\nVersion: 1\nFrequency: 433920000\n"
@@ -2676,6 +2941,12 @@ class FakeFlipper:
         self.fs["/ext/badusb/demo.txt"] = b"REM fake\nSTRING hello\n"
         for p in self.fs:
             self.mtimes[p] = 1767268800  # 2026-01-01T12:00:00Z
+
+    def _install_stock_apps(self) -> None:
+        for apps in (self.profile.external_apps, self.profile.unlisted_faps):
+            for name, path in apps.items():
+                self.fs[path.rsplit("/", 1)[0]] = None
+                self.fs[path] = make_fap(name, self.profile.api)
 
     def _touch(self, path: str) -> None:
         dt, _ = self._now()
@@ -2702,6 +2973,8 @@ class FakeFlipper:
         """Validate a normalised path (storage_get_type_by_path / path_contains_only_ascii)."""
         if not path or not self._valid_prefix(path):
             return ERROR_STORAGE_INVALID_NAME
+        if not self.sd_present and (path == "/ext" or path.startswith("/ext/")):
+            return ERROR_STORAGE_NOT_READY
         last = path.rsplit("/", 1)[-1]
         if not all(0x20 <= ord(c) <= 0x7E for c in last):
             return ERROR_STORAGE_INVALID_NAME

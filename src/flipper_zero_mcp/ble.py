@@ -8,15 +8,19 @@ Android app; see ``docs/DESIGN.md``):
   (MTU 414 at most, so 411 bytes). Flipper to host: **indications** on
   :data:`CHAR_FROM_FLIPPER_UUID`. The bytes form the same varint-delimited ``PB.Main`` stream as
   over USB; frames span writes and indications freely.
-* Flow control: :data:`CHAR_FLOW_CONTROL_UUID` holds the free RPC input buffer as a
-  **big-endian** uint32. The host must never write more bytes than it holds credits. The Flipper
-  notifies the full buffer size (1024) again only after the host used **all** credits and the
-  RPC decoder drained the buffer; a notified value replaces the host's counter. Overrunning the
-  window loses bytes, which ends in a decode error and a dropped link.
+* Flow control: :data:`CHAR_FLOW_CONTROL_UUID` is a **big-endian** uint32 holding the value the
+  Flipper notified last, not the buffer space that is free right now. The host counts down from
+  it and must never write more bytes than it holds credits. The Flipper notifies the full buffer
+  size (1024) again only after the host used **all** credits and the RPC decoder drained the
+  buffer; a notified value replaces the host's counter. Overrunning the window loses bytes, which
+  ends in a decode error and a dropped link. The value 0 means that no RPC session is open.
 * The RPC session opens when the link is paired or encrypted (credits become 1024); there is no
   CLI over BLE and no ``start_rpc_session``. ``stop_session`` does nothing over BLE: disconnect.
+* Momentum and RogueMaster close the RPC session (credits become 0) while they are locked with a
+  PIN, keep the link, and open a new session on it at the unlock (``desktop.c``, ``rpc.c``),
+  unless "Allow BLE RPC While Locked" is on. Official and Unleashed keep the session.
 * Writing 4 zero bytes to :data:`CHAR_RPC_STATUS_UUID` restarts the Flipper's BLE stack (the link
-  drops; reconnecting gives a fresh session).
+  drops; reconnecting gives a fresh session). Without an open RPC session it does nothing.
 * Every characteristic needs an authenticated (MITM-paired) link: pair once with
   :func:`flipper_zero_mcp.ble_pair.pair` or the OS settings.
 * One central at a time: a connected phone app hides the Flipper from the PC.
@@ -38,6 +42,7 @@ import asyncio
 import concurrent.futures
 import logging
 import queue
+import re
 import sys
 import threading
 import time
@@ -52,6 +57,7 @@ from flipper_zero_mcp.errors import (
     FlipperError,
     FlipperNotFound,
     FlipperNotPaired,
+    FlipperRpcLocked,
     FlipperTimeout,
     FlipperUnsupported,
     RpcError,
@@ -76,10 +82,12 @@ __all__ = [
     "DIS_SERVICE_UUID",
     "DIS_SOFTWARE_REVISION_UUID",
     "FLIPPER_OUI",
+    "MACOS_HELP",
     "MAX_ATT_MTU",
     "MAX_WRITE_CHUNK",
     "PAIRING_HELP",
     "RPC_BUFFER_SIZE",
+    "RPC_LOCKED_HELP",
     "SERIAL_SERVICE_UUID",
     "BleDeviceInfo",
     "BleTransport",
@@ -105,7 +113,7 @@ SERIAL_SERVICE_UUID = "8fe5b3d5-2e7f-4a98-2a48-7acc60fe0000"
 CHAR_TO_FLIPPER_UUID = "19ed82ae-ed21-4c9d-4145-228e62fe0000"
 #: Flipper to host RPC bytes (INDICATE).
 CHAR_FROM_FLIPPER_UUID = "19ed82ae-ed21-4c9d-4145-228e61fe0000"
-#: Free RPC input buffer, big-endian uint32 (READ, NOTIFY).
+#: RPC input buffer size notified last, big-endian uint32; 0 = no RPC session (READ, NOTIFY).
 CHAR_FLOW_CONTROL_UUID = "19ed82ae-ed21-4c9d-4145-228e63fe0000"
 #: RPC session status, little-endian uint32 0/1 (READ, NOTIFY); writing zeros restarts BLE.
 CHAR_RPC_STATUS_UUID = "19ed82ae-ed21-4c9d-4145-228e64fe0000"
@@ -148,11 +156,24 @@ PAIRING_HELP = (
     "Pair the Flipper with this computer once (Bluetooth on: Flipper Settings > Bluetooth; the "
     "Flipper shows a 6-digit code to type in): with flipper_zero_mcp.ble_pair.pair(), or "
     "Windows: Settings > Bluetooth & devices > Add device > Bluetooth, pick the Flipper (Momentum "
-    "lists it under its bare name, without 'Flipper ') and type the code; Linux: bluetoothctl, "
+    "and RogueMaster list it under its bare name, without 'Flipper ') and type the code; Linux: bluetoothctl, "
     "then 'agent KeyboardDisplay', 'default-agent', 'pair <MAC>', type the code, 'trust <MAC>'. "
     "If it was paired before and stopped working, remove it on the computer and on the Flipper "
     "(Settings > Bluetooth > Unpair All Devices), then pair again."
 )
+
+RPC_LOCKED_HELP = (
+    "The Flipper is connected over Bluetooth but keeps its RPC service closed: most likely it is locked with a "
+    "PIN. Momentum and RogueMaster refuse Bluetooth RPC while PIN-locked, unless their lock screen setting "
+    "'Allow BLE RPC While Locked' is on, so it cannot be unlocked from here. Ask the user to unlock it on the "
+    "device, then repeat the call. The Bluetooth bond is fine, leave it alone."
+)
+
+MACOS_HELP = (
+    "Bluetooth is not supported on macOS: the system hides the Flipper's Bluetooth address and shows a UUID of "
+    "its own instead, which this server does not work with. Connect the Flipper over USB."
+)
+_MAC_ADDRESS_RE = re.compile(r"[0-9A-F]{2}(:[0-9A-F]{2}){5}")
 
 #: Error texts meaning the link is not (or no longer) authenticated.
 _AUTH_MARKERS = (
@@ -200,7 +221,7 @@ def run_async(fn: Callable[..., Coroutine[Any, Any, T]], *args: Any, name: str =
 def is_flipper_advertisement(address: str, service_uuids: list[str] | tuple[str, ...] | None) -> bool:
     """``True`` for a Flipper: address OUI ``80:E1:26`` or an advertised ``0x3080..0x3083`` UUID.
 
-    Never decided by name: Momentum advertises the bare device name, without ``"Flipper "``.
+    Never decided by name: Momentum and RogueMaster advertise the bare device name, without ``"Flipper "``.
     """
     if (address or "").upper().startswith(FLIPPER_OUI):
         return True
@@ -223,7 +244,7 @@ class BleDeviceInfo:
     Attributes:
         address: Bluetooth address (``80:E1:26:...``).
         name: advertised or OS-known name (``"Flipper Fakey"`` on official firmware, the bare
-            name on Momentum), or ``None``.
+            name on Momentum and RogueMaster), or ``None``.
         rssi: signal strength in dBm; ``None`` for a bonded Flipper that was not heard in the scan.
         color: ``"black"``, ``"white"``, ``"transparent"`` or ``None``.
         bonded: the OS holds a pairing (bond) for it (only known for entries from the bond list).
@@ -306,6 +327,8 @@ class _LoopThread:
 
     def __init__(self, name: str) -> None:
         self.loop = asyncio.new_event_loop()
+        #: Set when :meth:`BleTransport.abort` ends the loop: nothing new may be run on it.
+        self.aborted = False
         self._ready = threading.Event()
         self._thread = threading.Thread(target=self._main, name=name, daemon=True)
         self._thread.start()
@@ -337,10 +360,15 @@ class _LoopThread:
 
     @property
     def alive(self) -> bool:
-        return self._thread.is_alive() and not self.loop.is_closed()
+        return self._thread.is_alive() and not self.loop.is_closed() and not self.aborted
 
-    def run(self, coro: Coroutine[Any, Any, T], timeout: float | None) -> T:
-        """Run ``coro`` on the loop and wait for it (``FlipperTimeout`` after ``timeout`` s)."""
+    def join(self, timeout: float) -> None:
+        """Wait for a loop that is stopping by itself."""
+        self._thread.join(timeout)
+
+    def run(self, coro: Coroutine[Any, Any, T], timeout: float, cancel: threading.Event | None = None) -> T:
+        """Run ``coro`` on the loop and wait for it (``FlipperTimeout`` after ``timeout`` s,
+        ``FlipperCancelled`` once ``cancel`` is set)."""
         if self.in_loop_thread:
             coro.close()
             raise RuntimeError("BleTransport called from its own event loop thread (a listener must not block)")
@@ -349,7 +377,15 @@ class _LoopThread:
             raise FlipperDisconnected("Bluetooth transport is closed")
         fut = asyncio.run_coroutine_threadsafe(coro, self.loop)
         try:
-            return fut.result(timeout)
+            if cancel is None:
+                return fut.result(timeout)
+            deadline = time.monotonic() + timeout
+            while not fut.done() and (remaining := deadline - time.monotonic()) > 0:
+                if cancel.is_set():
+                    fut.cancel()
+                    raise FlipperCancelled("operation cancelled")
+                concurrent.futures.wait([fut], min(remaining, _CANCEL_POLL_S))
+            return fut.result(0)
         except concurrent.futures.TimeoutError:
             fut.cancel()
             raise FlipperTimeout(f"Bluetooth operation did not finish within {timeout:g} s") from None
@@ -375,6 +411,10 @@ class _LoopThread:
                 logger.warning("BLE event loop thread did not stop within %.0f s", timeout)
 
 
+#: How often a cancellable request looks at ``cancel_event`` while it waits.
+_CANCEL_POLL_S = 0.25
+
+
 class _Disconnect:
     """Sentinel placed in the reply queue when the link dies."""
 
@@ -391,6 +431,25 @@ _INCOMPLETE_SERVICES_RETRY_S = 1.0
 _INCOMPLETE_SERVICES_WINDOW_S = 20.0
 #: Seconds allowed for asking BlueZ whether it already holds a link to the Flipper.
 _BLUEZ_LOOKUP_TIMEOUT_S = 3.0
+#: Seconds allowed for ending such a link.
+_BLUEZ_RELEASE_TIMEOUT_S = 12.0
+#: Seconds a session that may be another program's gets to answer a ping after connecting.
+_PROBE_TIMEOUT_S = 3.0
+#: Seconds between the Flipper closing its RPC session and calling it locked. A Bluetooth restart
+#: or an app that takes the radio over closes the session too, but then the link drops right after.
+_SESSION_CLOSED_GRACE_S = 0.5
+#: Seconds a cancelled request gets to end by itself before the link is dropped to stop it.
+_CANCEL_DRAIN_S = 0.5
+#: Parts of a multi-part request written in one go. The flow-control window then cuts the stream
+#: instead of the frames, which saves a quarter of the acknowledged writes; cancelling and early
+#: errors are looked at between batches.
+_BATCH_PARTS = 4
+#: On Linux only the last write of a send waits for its response. BlueZ keeps the link at a connection
+#: interval of 30-50 ms, so a response for every write held uploads at 3 KiB/s. The writes arrive in
+#: order, so the last response covers the others; the flow-control window limits them as before.
+_ACK_LAST_WRITE_ONLY = sys.platform.startswith("linux")
+if _ACK_LAST_WRITE_ONLY:
+    _BATCH_PARTS = 16  # one response per 8 KB, about a second
 
 
 def _held_link_hint(address: str) -> str:
@@ -405,22 +464,22 @@ def _held_link_hint(address: str) -> str:
 
 
 async def _bluez_held_device(address: str) -> Any:
-    """A bleak ``BLEDevice`` for a bonded Flipper that BlueZ holds an unused link to, else ``None``.
+    """End an unused link BlueZ holds to a bonded Flipper; return ``None`` (connect normally).
 
     BlueZ keeps a link after the program that opened it exits without disconnecting, and after
-    pairing in the system's Bluetooth settings. Such a Flipper does not advertise. A link to a
-    Flipper that is not bonded yet is left alone: pairing is under way on it. So is a link on
-    which a program is subscribed to a characteristic: that program (a second copy of this
-    transport, for one) runs an RPC session there, and joining it would mix the two sessions'
-    frames and end the link under it on close. A program that holds the link without a
+    pairing in the system's Bluetooth settings. Such a Flipper does not advertise, and its RPC
+    session is still the old one, perhaps with half a request in its buffer: a new link is the
+    only way to a new session, and the Flipper advertises again as soon as the old one is down.
+    If BlueZ does not end the link, a bleak ``BLEDevice`` to join it with is returned instead.
+
+    A link to a Flipper that is not bonded yet is left alone: pairing is under way on it. So is a
+    link on which a program is subscribed to a characteristic: that program (a second copy of
+    this transport, for one) runs an RPC session there. A program that holds the link without a
     subscription is not seen. ``None`` as well when BlueZ cannot be asked.
     """
+    from flipper_zero_mcp import ble_pair
 
-    async def lookup() -> Any:
-        from bleak.backends.device import BLEDevice
-
-        from flipper_zero_mcp import ble_pair
-
+    async def lookup() -> tuple[str, dict[str, Any]] | None:
         bus = await ble_pair.SystemBus.connect()
         try:
             found = await ble_pair._bluez_find(bus, address)
@@ -432,15 +491,38 @@ async def _bluez_held_device(address: str) -> Any:
             if await ble_pair._bluez_notifying(bus, path):
                 logger.debug("BlueZ's link to %s is in use by another program", address)
                 return None
+            return path, props
         finally:
             bus.disconnect()
-        return BLEDevice(address, props.get("Alias"), {"path": path, "props": props})
+
+    async def release(path: str) -> bool:
+        bus = await ble_pair.SystemBus.connect()
+        try:
+            await ble_pair._bluez_disconnect(bus, path, address)
+            found = await ble_pair._bluez_find(bus, address)
+            return found is None or not found[1].get("Connected")
+        finally:
+            bus.disconnect()
 
     try:
-        return await asyncio.wait_for(lookup(), _BLUEZ_LOOKUP_TIMEOUT_S)
+        held = await asyncio.wait_for(lookup(), _BLUEZ_LOOKUP_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001 - optional: without it bleak scans for the Flipper
         logger.debug("could not ask BlueZ about %s: %s", address, exc or type(exc).__name__)
         return None
+    if held is None:
+        return None
+    path, props = held
+    try:
+        released = await asyncio.wait_for(release(path), _BLUEZ_RELEASE_TIMEOUT_S)
+    except Exception as exc:  # noqa: BLE001 - the link is joined instead
+        logger.debug("could not end BlueZ's link to %s: %s", address, exc or type(exc).__name__)
+        released = False
+    if released:
+        logger.info("ended an unused link BlueZ held to %s", address)
+        return None
+    from bleak.backends.device import BLEDevice
+
+    return BLEDevice(address, props.get("Alias"), {"path": path, "props": props})
 
 
 class _IncompleteServices(FlipperError):
@@ -462,12 +544,14 @@ class BleTransport:
             bleak-like client (``connect``, ``disconnect``, ``is_connected``, ``mtu_size``,
             ``start_notify``, ``read_gatt_char``, ``write_gatt_char``). ``disconnected_callback``
             takes the client. Default: :class:`bleak.BleakClient` (no GATT cache on Windows; on
-            Linux it takes over a link to the Flipper that BlueZ holds and no program is
+            Linux it first ends a link to the Flipper that BlueZ holds and no program is
             subscribed on).
             Tests pass :func:`flipper_zero_mcp.testing.fake_ble.FakeBlePeripheral.client_factory`.
         default_timeout: default per-part timeout of :meth:`request`, in seconds.
         connect_timeout: seconds for the BLE connection (the Flipper must be advertising).
-        rpc_ready_timeout: seconds to wait for the RPC session when the credit counter is 0.
+        rpc_ready_timeout: seconds to wait for the RPC session when the credit counter is 0. The
+            link is authenticated by then and the session opens with that, so a Flipper that
+            opens none refuses RPC (:class:`~flipper_zero_mcp.errors.FlipperRpcLocked`).
         credit_timeout: seconds to wait for a flow-control refill before giving up.
         mtu_wait: seconds to wait for an MTU above the default 23 after connecting.
     """
@@ -482,7 +566,7 @@ class BleTransport:
         client_factory: Callable[[str, Callable[[Any], None]], Any] | None = None,
         default_timeout: float = 10.0,
         connect_timeout: float = 30.0,
-        rpc_ready_timeout: float = 10.0,
+        rpc_ready_timeout: float = 3.0,
         credit_timeout: float = 30.0,
         mtu_wait: float = 2.0,
     ) -> None:
@@ -502,7 +586,8 @@ class BleTransport:
         #: may have reached the device, as with the USB transport). A write that failed after it
         #: left counts: its bytes may have arrived even though the write response was lost.
         self.write_count = 0
-        #: Optional cancellation flag, checked between the parts of a multi-part request.
+        #: Optional cancellation flag, checked between the parts of a multi-part request and
+        #: while a ``cancellable`` request waits.
         self.cancel_event: threading.Event | None = None
         #: Text of the last unexpected link loss (``None`` = none yet).
         self.last_disconnect_reason: str | None = None
@@ -513,6 +598,11 @@ class BleTransport:
         self._connected = False
         self._broken = False
         self._lost = False  # link loss already reported for the current connection
+        self._had_credits = False  # the current connection had an RPC session
+        self._session_closed = False  # ... and the Flipper closed it (see _on_credit)
+        self._rpc_locked = False  # ... and refuses a new one: the reason for the link loss
+        self._joined = False  # the RPC session may be another program's (see open)
+        self._drop_task: asyncio.Task[None] | None = None
         self._mtu = _DEFAULT_ATT_MTU
         self._chunk = _DEFAULT_ATT_MTU - 3
         self._credits = 0
@@ -577,7 +667,7 @@ class BleTransport:
     def _bleak_client(self, address: str, disconnected_callback: Callable[[Any], None], device: Any = None) -> Any:
         from bleak import BleakClient
 
-        # ``device``: the BlueZ device object of a Flipper BlueZ is already connected to. With it
+        # ``device``: the BlueZ device object of a Flipper BlueZ stays connected to. With it
         # bleak's BlueZ backend skips its scan for an advertisement (which such a Flipper never
         # sends) and uses the existing link.
         target: Any = device if device is not None else address
@@ -606,20 +696,32 @@ class BleTransport:
                 remote/keyboard app running, or connected to another device such as a phone; with
                 a custom ``client_factory`` on Linux also when BlueZ still holds a link to it).
             FlipperNotPaired: the link is not authenticated (pair first, see :data:`PAIRING_HELP`).
-            FlipperTimeout / FlipperDisconnected: the connection or the RPC session failed.
+            FlipperRpcLocked: connected, but the Flipper opens no RPC session (PIN-locked).
+            FlipperTimeout / FlipperDisconnected: the connection failed.
+            FlipperUnsupported: macOS (see :data:`MACOS_HELP`).
         """
+        if self._default_client and sys.platform == "darwin" and _MAC_ADDRESS_RE.fullmatch(self._address):
+            raise FlipperUnsupported(MACOS_HELP)  # it would only scan in vain
         with self.lock:
             if self.is_open:
                 return
             if self._loop is not None:
                 self._teardown()  # a dead previous session
             retry_until = time.monotonic() + _INCOMPLETE_SERVICES_WINDOW_S
+            reconnected = False
             while True:
                 self._loop = _LoopThread(f"flipper-ble-{self._address}")
                 budget = self.connect_timeout + self.mtu_wait + self.rpc_ready_timeout + 15.0
+                budget += _BLUEZ_RELEASE_TIMEOUT_S
                 try:
                     self._loop.run(self._async_open(), budget)
-                    break
+                    if reconnected or not self._joined or self._session_answers(self._loop):
+                        break
+                    # The session of a program that died in the middle of a request: ours was
+                    # taken for the rest of it. Closing the link ends that session.
+                    logger.info("Flipper %s: joined a stuck RPC session, reconnecting", self._address)
+                    reconnected = True
+                    self._teardown()
                 except _IncompleteServices:
                     self._teardown()
                     if time.monotonic() + _INCOMPLETE_SERVICES_RETRY_S > retry_until:
@@ -636,6 +738,17 @@ class BleTransport:
             logger.info("connected to Flipper %s over BLE (MTU %d, %d credits)", self._address, self._mtu, self._credits)
             self._run_hooks(self._start_hooks, "on_rpc_start")
 
+    def _session_answers(self, loop: _LoopThread) -> bool:
+        """Whether the RPC session answers a ping."""
+        ping = flipper_pb2.Main()
+        ping.system_ping_request.SetInParent()
+        try:
+            self._request_locked(loop, ping, None, _PROBE_TIMEOUT_S, on_sent=None, on_reply=None, cancellable=False)
+        except (FlipperTimeout, FlipperDisconnected) as exc:
+            logger.debug("no answer to the first ping: %s", exc)
+            return False
+        return True
+
     async def _async_open(self) -> None:
         self._credit_event = asyncio.Event()
         self._write_lock = asyncio.Lock()
@@ -643,13 +756,20 @@ class BleTransport:
         self._replies = queue.Queue()
         self._broken = False
         self._lost = False
+        self._had_credits = False
+        self._session_closed = False
+        self._rpc_locked = False
+        self._joined = False
         self._credits = 0
         self._mtu = _DEFAULT_ATT_MTU
         self._chunk = _DEFAULT_ATT_MTU - 3
         if self._default_client and sys.platform.startswith("linux"):
             held = await _bluez_held_device(self._address)
+            self._joined = held is not None
             client = self._bleak_client(self._address, self._on_client_disconnect, held)
         else:
+            # Windows keeps a link for a while after its program exited, and does not tell.
+            self._joined = self._default_client and sys.platform == "win32"
             client = self._client_factory(self._address, self._on_client_disconnect)
         self._client = client
         try:
@@ -657,7 +777,9 @@ class BleTransport:
         except asyncio.TimeoutError:
             raise FlipperTimeout(
                 f"no Bluetooth connection to {self._address} within {self.connect_timeout:g} s; is the Flipper "
-                "advertising (Bluetooth on, no phone connected to it)?" + _held_link_hint(self._address)
+                "advertising (Bluetooth on, no phone connected to it)? If flipper_ble_scan finds it and shows it as "
+                "bonded, the pairing is probably out of date: flipper_ble_unpair, then flipper_ble_pair."
+                + _held_link_hint(self._address)
             ) from None
         except Exception as exc:
             raise self._connect_error(exc) from exc
@@ -682,11 +804,10 @@ class BleTransport:
                     if not self._connected:
                         raise FlipperDisconnected("the Flipper dropped the Bluetooth link while starting RPC")
             except asyncio.TimeoutError:
-                raise FlipperTimeout(
-                    f"the Flipper's RPC session did not start within {self.rpc_ready_timeout:g} s (no flow-control "
-                    "credits). A BLE remote/keyboard app may be running on the Flipper, or the link is not "
-                    "authenticated. " + PAIRING_HELP
-                ) from None
+                # The characteristic could be read, so the link is authenticated and the serial
+                # profile runs: the Flipper itself refuses the session.
+                raise FlipperRpcLocked(RPC_LOCKED_HELP) from None
+        self._had_credits = True
 
     async def _negotiate_mtu(self, client: Any) -> None:
         """Make sure the MTU exchange happened before any RPC byte (indications are cut to MTU-3)."""
@@ -736,6 +857,8 @@ class BleTransport:
         """Disconnect the client (best effort), stop the loop thread, fail waiters."""
         self._open = False
         loop, self._loop = self._loop, None
+        if loop is not None and loop.aborted:
+            loop.join(10.0)  # it disconnects first
         if loop is not None and loop.alive and not loop.in_loop_thread:
             try:
                 loop.run(self._async_disconnect(), 10.0)
@@ -785,8 +908,16 @@ class BleTransport:
         self.last_disconnect_reason = reason
         if was_up:
             logger.warning("Flipper %s: %s", self._address, reason)
-        self._replies.put(_Disconnect(FlipperDisconnected(f"Flipper disconnected: {reason}")))
+        self._replies.put(_Disconnect(self._link_error()))
         self._notify_disconnect()
+
+    def _link_error(self) -> FlipperError:
+        """The error for a request the lost link cut off."""
+        if self._rpc_locked:
+            return FlipperRpcLocked(
+                f"{RPC_LOCKED_HELP} It was locked during this call: what was already sent may have been carried out."
+            )
+        return FlipperDisconnected(f"Flipper disconnected: {self.last_disconnect_reason or 'link lost'}")
 
     def _notify_disconnect(self) -> None:
         with self._listeners_lock:
@@ -798,12 +929,33 @@ class BleTransport:
                 logger.exception("disconnect listener %r failed", cb)
 
     def _on_credit(self, _sender: Any, data: bytes | bytearray) -> None:
-        """Flow-control notification: the value replaces the credit counter."""
+        """Flow-control notification: the value replaces the credit counter.
+
+        0 is never a refill: the Flipper closed the RPC session. Credits after that belong to a new
+        session, which knows nothing of our subscriptions and may start in the middle of a frame
+        of ours, so the link is dropped and the next :meth:`open` starts over.
+        """
         if len(data) < 4:
             return
         self._credits = int.from_bytes(bytes(data[:4]), "big")
+        if self._credits == 0:
+            if self._had_credits and not self._session_closed:
+                self._session_closed = True
+                asyncio.get_running_loop().call_later(_SESSION_CLOSED_GRACE_S, self._refused, self._client)
+            return
+        if self._session_closed:
+            self._credits = 0
+            self._break_link("the Flipper replaced its RPC session (locked and unlocked)", False)
+            return
+        self._had_credits = True
         if self._credit_event is not None:
             self._credit_event.set()
+
+    def _refused(self, client: Any) -> None:
+        """The RPC session is closed but the link stayed up: the Flipper is locked (loop thread)."""
+        if client is self._client and self._connected and not self._broken:
+            self._rpc_locked = True
+            self._break_link("the Flipper closed its RPC session (locked with a PIN)", False)
 
     def _on_data(self, _sender: Any, data: bytes | bytearray) -> None:
         """Indication with RPC bytes (loop thread): reassemble frames and route them."""
@@ -845,8 +997,7 @@ class BleTransport:
             return
         self._broken = True
         self._link_lost(reason)
-        loop = asyncio.get_running_loop()
-        loop.create_task(self._async_drop(restart))
+        self._drop_task = asyncio.get_running_loop().create_task(self._async_drop(restart))
 
     async def _async_drop(self, restart: bool) -> None:
         client = self._client
@@ -863,6 +1014,31 @@ class BleTransport:
             await asyncio.wait_for(client.disconnect(), 5.0)
         except Exception as exc:  # noqa: BLE001
             logger.debug("disconnect after a broken stream failed: %s", exc)
+
+    def abort(self) -> None:
+        """Kill the link without waiting for :attr:`lock`; a blocked call then ends with
+        :class:`FlipperDisconnected`.
+
+        For a call that did not stop after it was cancelled. Use :meth:`close` otherwise.
+        """
+        loop = self._loop
+        if loop is None:
+            return
+        self._open = False
+        loop.call_soon(self._abort, loop)
+        loop.aborted = True
+
+    def _abort(self, loop: _LoopThread) -> None:
+        """Drop the link, then stop the loop thread: nobody may close this transport (loop thread)."""
+        self._break_link("the call was cancelled and did not stop in time", False)
+        drop = self._drop_task
+
+        async def finish() -> None:
+            if drop is not None:
+                await asyncio.wait([drop])
+            loop.stop()
+
+        self._drop_task = asyncio.get_running_loop().create_task(finish())
 
     # ------------------------------------------------------------------ errors
 
@@ -908,7 +1084,7 @@ class BleTransport:
             while pos < len(data):
                 while self._credits <= 0:
                     if not self._connected:
-                        raise FlipperDisconnected(f"Flipper disconnected: {self.last_disconnect_reason or 'link lost'}")
+                        raise self._link_error()
                     self._credit_event.clear()
                     try:
                         await asyncio.wait_for(self._credit_event.wait(), self.credit_timeout)
@@ -919,7 +1095,7 @@ class BleTransport:
                             "its Bluetooth was restarted, reconnect"
                         ) from None
                 if not self._connected or self._client is None:
-                    raise FlipperDisconnected(f"Flipper disconnected: {self.last_disconnect_reason or 'link lost'}")
+                    raise self._link_error()
                 n = min(len(data) - pos, self._credits, self._chunk)
                 # Count the credits before awaiting the write: the refill notification for this
                 # very write can arrive before the write response, and it replaces the counter.
@@ -928,8 +1104,11 @@ class BleTransport:
                 # got the bytes but before the write response, bleak raises although the command
                 # was delivered (and runs), so it must not look unsent to a retrying caller.
                 self.write_count += 1
+                acknowledged = not _ACK_LAST_WRITE_ONLY or pos + n == len(data)
                 try:
-                    await self._client.write_gatt_char(CHAR_TO_FLIPPER_UUID, bytes(view[pos : pos + n]), response=True)
+                    await self._client.write_gatt_char(
+                        CHAR_TO_FLIPPER_UUID, bytes(view[pos : pos + n]), response=acknowledged
+                    )
                 except Exception as exc:
                     error = self._gatt_error(exc, "write")
                     if isinstance(error, FlipperNotPaired):
@@ -960,12 +1139,15 @@ class BleTransport:
 
         Raises:
             FlipperDisconnected: the link is closed (call :meth:`open` again to reconnect).
+            FlipperRpcLocked: it was closed because the Flipper refuses RPC (PIN-locked).
         """
         self._require_open()
 
     def _require_open(self) -> _LoopThread:
         loop = self._loop
         if not self.is_open or loop is None:
+            if self._rpc_locked:
+                raise FlipperRpcLocked(RPC_LOCKED_HELP)
             reason = self.last_disconnect_reason
             raise FlipperDisconnected(
                 "Bluetooth link to the Flipper is not open" + (f" ({reason})" if reason else "")
@@ -1018,7 +1200,7 @@ class BleTransport:
         for hook in list(hooks):
             try:
                 hook()
-            except FlipperDisconnected:
+            except (FlipperDisconnected, FlipperRpcLocked):
                 raise
             except Exception:
                 logger.exception("%s hook %r failed", label, hook)
@@ -1038,18 +1220,26 @@ class BleTransport:
         parts: list[flipper_pb2.Main] | None = None,
         on_sent: Callable[[int], None] | None = None,
         on_reply: Callable[[flipper_pb2.Main], None] | None = None,
+        cancellable: bool = False,
     ) -> list[flipper_pb2.Main]:
         """Send an RPC request and return all reply parts (see ``FlipperTransport.request``).
 
-        Requests run one at a time. A multi-part request (``parts``) stops early when the
-        Flipper answers with an error, and between parts checks :attr:`cancel_event`: on cancel
-        the request is ended with an empty final part and :class:`FlipperCancelled` is raised.
+        Requests run one at a time. A multi-part request (``parts``) is written a few parts at a
+        time. Between those it stops early when the Flipper answers with an error, and checks
+        :attr:`cancel_event`: on cancel the request is ended with an empty final part and
+        :class:`FlipperCancelled` is raised.
+
+        With ``cancellable`` a set :attr:`cancel_event` also ends the wait for the reply. If the
+        Flipper is not done with the request right after that, the link is dropped: a download
+        would go on for minutes and hold up the next request. :meth:`open` connects again.
 
         Raises:
             RpcError: a reply part has ``command_status != OK``.
             FlipperTimeout: no (further) reply in time.
             FlipperDisconnected: the link died.
-            FlipperCancelled: :attr:`cancel_event` was set during a multi-part request.
+            FlipperRpcLocked: the Flipper closed its RPC session (PIN-locked).
+            FlipperCancelled: :attr:`cancel_event` was set during a multi-part or ``cancellable``
+                request.
         """
         with self.lock:
             loop = self._require_open()
@@ -1060,6 +1250,7 @@ class BleTransport:
                 self.default_timeout if timeout is None else timeout,
                 on_sent=on_sent,
                 on_reply=on_reply,
+                cancellable=cancellable,
             )
 
     def _request_locked(
@@ -1071,6 +1262,7 @@ class BleTransport:
         *,
         on_sent: Callable[[int], None] | None,
         on_reply: Callable[[flipper_pb2.Main], None] | None,
+        cancellable: bool,
     ) -> list[flipper_pb2.Main]:
         if parts is not None and not parts:
             raise ValueError("parts must not be empty")
@@ -1093,17 +1285,22 @@ class BleTransport:
         content = sources[0].WhichOneof("content")
         logger.debug("rpc> id=%d %s%s", cid, content, f" ({len(messages)} parts)" if parts else "")
         replies: list[flipper_pb2.Main] = []
+        cancel = self.cancel_event if cancellable else None
+        if cancel is not None and cancel.is_set():
+            raise FlipperCancelled("operation cancelled")
         try:
-            for index, msg in enumerate(messages):
-                if index > 0 and self.cancel_event is not None and self.cancel_event.is_set():
-                    self._cancel_multipart(loop, msg, timeout)
+            for start in range(0, len(messages), _BATCH_PARTS):
+                batch = messages[start : start + _BATCH_PARTS]
+                if start > 0 and self.cancel_event is not None and self.cancel_event.is_set():
+                    self._cancel_multipart(loop, batch[0], timeout)
                     raise FlipperCancelled(
-                        f"RPC {content} cancelled after {index} of {len(messages)} parts; the request was "
+                        f"RPC {content} cancelled after {start} of {len(messages)} parts; the request was "
                         "ended on the Flipper (a file being written is incomplete)"
                     )
-                self._send_frame(loop, frame_message(msg), timeout)
+                self._send_frames(loop, b"".join(frame_message(msg) for msg in batch), timeout, cancel)
                 if on_sent is not None:
-                    on_sent(index)
+                    for index in range(start, start + len(batch)):
+                        on_sent(index)
                 if len(messages) > 1:
                     early = self._poll_reply()
                     if early is not None:
@@ -1113,17 +1310,51 @@ class BleTransport:
                             return replies
             while True:
                 try:
-                    item = self._replies.get(timeout=timeout)
-                except queue.Empty:
-                    raise FlipperTimeout(f"no reply to RPC {content} (id {cid}) within {timeout:g} s") from None
-                if isinstance(item, _Disconnect):
-                    raise item.error
+                    item = self._await_reply(timeout, cancel)
+                except FlipperCancelled:
+                    self._end_cancelled(loop)
+                    raise
+                if item is None:
+                    raise FlipperTimeout(f"no reply to RPC {content} (id {cid}) within {timeout:g} s")
                 self._check_reply(item, replies, on_reply)
                 if not item.has_next:
                     return replies
         finally:
             with self._route_lock:
                 self._expected_id = None
+
+    def _await_reply(self, timeout: float, cancel: threading.Event | None) -> flipper_pb2.Main | None:
+        """The next reply part, or ``None`` after ``timeout`` s."""
+        deadline = time.monotonic() + timeout
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise FlipperCancelled("operation cancelled")
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                item = self._replies.get(timeout=remaining if cancel is None else min(remaining, _CANCEL_POLL_S))
+            except queue.Empty:
+                if time.monotonic() >= deadline:
+                    return None
+                continue
+            if isinstance(item, _Disconnect):
+                raise item.error
+            return item
+
+    def _end_cancelled(self, loop: _LoopThread) -> None:
+        """After a cancelled wait: let a short answer finish, else drop the link to stop the Flipper."""
+        deadline = time.monotonic() + _CANCEL_DRAIN_S
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                item = self._replies.get(timeout=remaining)
+            except queue.Empty:
+                break
+            if isinstance(item, _Disconnect) or not item.has_next:
+                return
+        self._drop_for_cancel(loop)
+
+    def _drop_for_cancel(self, loop: _LoopThread) -> None:
+        self._open = False  # at once: the drop itself runs on the loop thread
+        loop.call_soon(self._break_link, "the link was closed to stop a cancelled request", False)
 
     def _cancel_multipart(self, loop: _LoopThread, next_part: flipper_pb2.Main, timeout: float) -> None:
         """End a multi-part request early: an empty final part with the same id, then its reply."""
@@ -1133,7 +1364,7 @@ class BleTransport:
         if final.WhichOneof("content") == "storage_write_request":
             final.storage_write_request.ClearField("file")
         try:
-            self._send_frame(loop, frame_message(final), timeout)
+            self._send_frames(loop, frame_message(final), timeout)
             while True:
                 item = self._replies.get(timeout=timeout)
                 if isinstance(item, _Disconnect):
@@ -1147,12 +1378,17 @@ class BleTransport:
         except FlipperError as exc:
             logger.debug("ending a cancelled request failed: %s", exc)
 
-    def _send_frame(self, loop: _LoopThread, frame: bytes, timeout: float) -> None:
-        """Send one frame from a caller thread; a send that hangs leaves the stream unusable."""
+    def _send_frames(
+        self, loop: _LoopThread, frames: bytes, timeout: float, cancel: threading.Event | None = None
+    ) -> None:
+        """Send whole frames from a caller thread; one cut short (hung, cancelled) leaves the stream unusable."""
         try:
-            loop.run(self._send(frame), self.credit_timeout + timeout + 10.0)
+            loop.run(self._send(frames), self.credit_timeout + timeout + 10.0, cancel)
         except FlipperTimeout:
             loop.call_soon(self._break_link, "a write did not complete", False)
+            raise
+        except FlipperCancelled:
+            self._drop_for_cancel(loop)
             raise
 
     def _poll_reply(self) -> flipper_pb2.Main | None:
@@ -1195,7 +1431,13 @@ class BleTransport:
             msg.CopyFrom(main)
             msg.command_id = self._alloc_id()
             logger.info("rpc> id=%d %s (no reply expected; disconnecting)", msg.command_id, main.WhichOneof("content"))
-            self._send_frame(loop, frame_message(msg), 0.0)
+            before = self.write_count
+            try:
+                self._send_frames(loop, frame_message(msg), 0.0)
+            except FlipperDisconnected:
+                if self.write_count == before:
+                    raise
+                logger.info("the link dropped before the write was acknowledged: the Flipper is rebooting")
             self._teardown()
 
     # ------------------------------------------------------------------ GATT extras

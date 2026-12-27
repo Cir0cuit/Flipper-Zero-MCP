@@ -30,6 +30,9 @@ enum ScreenOrientation {
 message ScreenFrame {
     bytes data = 1;
     ScreenOrientation orientation = 2;
+    // Momentum and RogueMaster only: the RGB backlight colours
+    uint32 bg_color = 3;
+    uint32 fg_color = 4;
 }
 
 message StartScreenStreamRequest {
@@ -41,6 +44,11 @@ message StopScreenStreamRequest {
 message SendInputEventRequest {
     InputKey key = 1;
     InputType type = 2;
+}
+
+// Momentum and RogueMaster only (Main field 100): one character for the current view
+message SendAsciiEventRequest {
+    uint32 value = 1;
 }
 
 message StartVirtualDisplayRequest {

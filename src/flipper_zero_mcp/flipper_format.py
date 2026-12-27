@@ -30,8 +30,11 @@ __all__ = [
     "Entry",
     "FlipperFormatError",
     "SetResult",
+    "format_warnings",
+    "ir_signals",
     "parse",
     "set_value",
+    "shortened",
     "subghz_last_settings_warnings",
     "to_values",
 ]
@@ -105,6 +108,13 @@ def parse(text: str) -> list[Entry]:
     return entries
 
 
+def shortened(entry: Entry, limit: int = 300) -> Entry:
+    """``entry`` for showing: a long value (``RAW_Data``) cut to its start and its number of words."""
+    if len(entry.value) <= limit:
+        return entry
+    return Entry(entry.key, f"{entry.value[:limit]} ... ({len(entry.value.split())} values)", entry.line)
+
+
 def to_values(entries: list[Entry]) -> dict[str, str | list[str]]:
     """Entries as an ordered dict; a key that occurs more than once maps to the list of its values."""
     values: dict[str, Any] = {}
@@ -116,6 +126,49 @@ def to_values(entries: list[Entry]) -> dict[str, str | list[str]]:
         else:
             values[entry.key] = [values[entry.key], entry.value]
     return values
+
+
+#: ``Filetype`` of remotes: a list of signals, each starting with a ``name`` line.
+_IR_FILETYPES = ("IR signals file", "IR library file")
+#: A raw signal has hundreds of timings; this many are shown.
+_IR_DATA_SHOWN = 12
+
+
+def ir_signals(entries: list[Entry]) -> list[dict[str, str | int]] | None:
+    """The buttons of an infrared remote in file order, or ``None`` for another file type.
+
+    Each is ``{"name", "type", "protocol", "address", "command", ...}`` plus ``"line"`` (1-based, of
+    its ``name``). In :func:`to_values` the keys of parsed and raw signals end up in lists of
+    different length that no longer belong together. Long ``data`` is shortened.
+    """
+    if not entries or entries[0].value not in _IR_FILETYPES:
+        return None
+    signals: list[dict[str, str | int]] = []
+    for entry in entries:
+        if entry.key == "name":
+            signals.append({"name": entry.value, "line": entry.line + 1})
+        elif signals:
+            value = entry.value
+            timings = value.split()
+            if entry.key == "data" and len(timings) > _IR_DATA_SHOWN:
+                value = f"{' '.join(timings[:_IR_DATA_SHOWN])} ... ({len(timings)} timings)"
+            signals[-1][entry.key] = value
+    return signals
+
+
+def format_warnings(text: str) -> list[str]:
+    """Lines the firmware reads differently from what they look like (``flipper_format_stream.c``)."""
+    warnings: list[str] = []
+    for number, line in enumerate(_split_lines(text), 1):
+        content = _strip_eol(line)[0]
+        if _parse_line(content) is None:
+            continue
+        key, _, value = content.partition(":")
+        if value and not value.startswith(" "):
+            warnings.append(f"line {number}: no space after '{key}:'; the firmware skips the first character of the value")
+        elif key != key.strip():
+            warnings.append(f"line {number}: spaces around the key {key.strip()!r}; the firmware does not find it")
+    return warnings[:10]
 
 
 def _check_key(key: str) -> None:
@@ -197,10 +250,10 @@ def set_value(text: str, key: str, value: str, *, index: int | None = None) -> S
         raise FlipperFormatError(f"index {index} is out of range: {key} occurs {len(matches)} time(s)")
 
     entry = matches[index]
-    if entry.value == value:
-        return SetResult(text, "unchanged", entry.value, index, entry.line)
     content, eol = _strip_eol(lines[entry.line])
-    head = content.partition(":")[0]
+    if content == f"{key}: {value}":  # "Key:value" is rewritten: the firmware skips one character after ":"
+        return SetResult(text, "unchanged", entry.value, index, entry.line)
+    head = content.partition(":")[0].strip()
     lines[entry.line] = f"{head}: {value}{eol}"
     return SetResult("".join(lines), "replaced", entry.value, index, entry.line)
 

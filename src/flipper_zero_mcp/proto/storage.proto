@@ -52,10 +52,15 @@ message ListResponse {
 
 message ReadRequest {
     string path = 1;
+    // Ranged reads: Unleashed (protobuf 0.29+) and RogueMaster. Other firmware skips both
+    // fields and sends the whole file.
+    uint32 offset = 2;
+    uint32 size = 3; // 0 = to the end of the file
 }
 
 message ReadResponse {
     File file = 1;
+    bool ranged = 2; // set when the firmware honoured offset and size
 }
 
 message WriteRequest {

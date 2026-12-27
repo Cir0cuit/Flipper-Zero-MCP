@@ -18,6 +18,7 @@ __all__ = [
     "FlipperNotPaired",
     "FlipperPortBusy",
     "FlipperRebooting",
+    "FlipperRpcLocked",
     "FlipperTimeout",
     "FlipperUnsupported",
     "RpcAppActive",
@@ -51,7 +52,22 @@ class FlipperPortBusy(FlipperError):
 
 
 class FlipperTimeout(FlipperError):
-    """The device did not answer within the allotted time."""
+    """The device did not answer within the allotted time.
+
+    Attributes:
+        partial_output: everything a CLI command printed before it timed out (``""`` for other
+            requests); the message holds at most its start and end.
+    """
+
+    partial_output: str = ""
+
+
+class FlipperRpcLocked(FlipperError):
+    """Connected over Bluetooth, but the Flipper keeps its RPC service closed (PIN-locked).
+
+    Momentum and RogueMaster do this while they are locked with a PIN. Retrying or pairing again
+    does not help; someone has to unlock the Flipper on the device.
+    """
 
 
 class FlipperCancelled(FlipperError):

@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import io
+import shlex
 import tarfile
 import threading
 import time
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
 
 from flipper_zero_mcp import keyboard
 from flipper_zero_mcp.device import INPUT_KEYS, STORAGE_CHUNK_SIZE, FlipperDevice
-from flipper_zero_mcp.errors import FlipperDisconnected, FlipperError, FlipperTimeout, RpcError
+from flipper_zero_mcp.errors import FlipperCancelled, FlipperDisconnected, FlipperError, FlipperTimeout, RpcError
 from flipper_zero_mcp.proto import flipper_pb2
 from flipper_zero_mcp.screen import ScreenFrame
 from flipper_zero_mcp.transport import FlipperTransport, Mode
@@ -732,6 +735,30 @@ def test_gpio_validation(device: FlipperDevice, fake: FakeFlipper) -> None:
     assert [r for r in fake.rpc_requests if r.WhichOneof("content").startswith("gpio")] == []
 
 
+def test_app_exit_returns_when_the_app_has_closed(device: FlipperDevice, fake: FakeFlipper) -> None:
+    """Seen on a device: app_start right after app_exit (or ir_send) failed with status 17."""
+    device.app_start("Infrared", "RPC")
+    close = fake._exit_app
+
+    def close_later() -> None:
+        time.sleep(0.3)
+        with fake._cond:
+            close()
+
+    fake._exit_app = lambda: threading.Thread(target=close_later).start()  # type: ignore[method-assign]
+    device.app_exit()
+    device.app_start("NFC")
+    assert fake.running_app == "NFC"
+
+
+def test_stat_of_a_storage_root(device: FlipperDevice, fake: FakeFlipper) -> None:
+    """The firmware answers "invalid name" for the root of a mounted storage."""
+    fake._rpc_storage_stat_request = lambda req: fake._reply(req, flipper_pb2.ERROR_STORAGE_INVALID_NAME)  # type: ignore[method-assign]
+    assert device.storage_stat("/ext") == {"name": "/ext", "type": "dir", "size": 0}
+    with pytest.raises(RpcError):
+        device.storage_stat("/ext/a")
+
+
 def test_gpio_otg(device: FlipperDevice, fake: FakeFlipper) -> None:
     assert device.gpio_get_otg() is False
     device.gpio_set_otg(True)
@@ -938,3 +965,531 @@ def test_second_infrared_rpc_load_is_refused(device: FlipperDevice, fake: FakeFl
     assert fake.ignored_requests == 1
     device.app_exit()
     assert device.rpc_app_file is None
+
+
+# ------------------------------------------------------------------------- firmware differences
+
+
+@contextlib.contextmanager
+def open_device(fake: FakeFlipper) -> Iterator[FlipperDevice]:
+    """A device on a fake made by the test (another firmware fork, patched behaviour)."""
+    dev = FlipperDevice.open("fake", serial_factory=lambda _port: fake, default_timeout=2.0)
+    try:
+        yield dev
+    finally:
+        dev.close()
+        fake.shutdown()
+
+
+def set_info(fake: FakeFlipper, **values: str) -> None:
+    """Make the fake's device_info report other values."""
+    original = fake._rpc_system_device_info_request
+
+    def device_info(req: flipper_pb2.Main) -> None:
+        send, fake._reply = fake._reply, patched  # type: ignore[method-assign]
+        try:
+            original(req)
+        finally:
+            fake._reply = send  # type: ignore[method-assign]
+
+    def patched(req: flipper_pb2.Main, *args: Any, **content: Any) -> None:
+        entry = content.get("system_device_info_response")
+        if entry is not None and entry.key in values:
+            entry.value = values[entry.key]
+        FakeFlipper._reply(fake, req, *args, **content)
+
+    fake._rpc_system_device_info_request = device_info  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize(
+    ("given", "sent", "known_as"),
+    [
+        ("NFC", "NFC", "NFC"),
+        ("nfc", "NFC", "NFC"),
+        ("sub-ghz", "Sub-GHz", "Sub-GHz"),
+        ("subghz", "Sub-GHz", "Sub-GHz"),
+        ("lfrfid", "125 kHz RFID", "125 kHz RFID"),
+        ("js_app", "JS Runner", "JS Runner"),
+        ("/ext/apps/NFC/nfc.fap", "/ext/apps/NFC/nfc.fap", "NFC"),
+        ("/ext/apps/Games/snake.fap", "/ext/apps/Games/snake.fap", "/ext/apps/Games/snake.fap"),
+    ],
+)
+def test_app_start_canonicalises_stock_apps(
+    device: FlipperDevice, fake: FakeFlipper, given: str, sent: str, known_as: str
+) -> None:
+    """Regression: checks compared the display name, so "nfc" or the .fap path got round them. The
+    loader itself finds external apps only by display name or path (loader.c)."""
+    fake.fs["/ext/apps/NFC/nfc.fap"] = fake.fs["/ext/apps/Games/snake.fap"] = b"x"
+    device.app_start(given, "RPC")
+    assert requests_of(fake, "app_start_request")[-1].app_start_request.name == sent
+    assert device.rpc_app_name == device.app_seen == known_as
+
+
+@pytest.mark.parametrize(
+    ("fork", "path"),
+    [
+        ("Momentum", "/ext/apps/assets/js_app.fap"),
+        ("Unleashed", "/ext/apps/assets/js_app.fap"),
+        ("RM", "/ext/apps/Main/js_app.fap"),
+    ],
+)
+def test_app_start_js_runner_is_a_fap_on_custom_firmware(fork: str, path: str) -> None:
+    fake = FakeFlipper(fork=fork)
+    fake.fs[path] = b"x"
+    with open_device(fake) as dev:
+        dev.app_start("JS Runner", "/ext/a.js")
+        assert requests_of(fake, "app_start_request")[-1].app_start_request.name == path
+        assert dev.app_seen == "JS Runner"
+
+
+def test_infrared_second_load_guard_knows_the_fap_path(device: FlipperDevice, fake: FakeFlipper) -> None:
+    fake.fs["/ext/apps/Infrared/infrared.fap"] = b"x"
+    device.app_start("/ext/apps/Infrared/infrared.fap", "RPC")
+    device.app_load_file("/ext/infrared/TV.ir")
+    with pytest.raises(FlipperError, match="app_exit"):
+        device.app_load_file("/ext/infrared/TV.ir")
+
+
+@pytest.mark.parametrize(
+    ("fork", "version", "crashes"),
+    [
+        ("Official", "1.5.1", False),
+        ("Official", "unknown", False),
+        ("Momentum", "mntm-001", False),
+        ("Momentum", "mntm-012", False),
+        ("Momentum", "mntm-013", True),
+        ("Momentum", "mntm-dev", True),
+        ("Momentum", "", True),
+        ("Unleashed", "unlshd-098", False),
+        ("Unleashed", "unlshd-087e", True),
+        ("RM", "420", True),
+        ("SomeFork", "1.0", True),
+        ("", "1.0", True),
+    ],
+)
+def test_subghz_rpc_tx_crashes(fork: str, version: str, crashes: bool) -> None:
+    """The second confirm in the Tick handler of subghz_scene_rpc.c, per release."""
+    fake = FakeFlipper(fork=fork or "Official")
+    set_info(fake, firmware_origin_fork=fork, firmware_version=version)
+    with open_device(fake) as dev:
+        assert dev.subghz_rpc_tx_crashes() is crashes
+
+
+def test_subghz_rpc_button_is_refused_under_every_name() -> None:
+    fake = FakeFlipper(fork="RM")
+    fake.fs["/ext/apps/Sub-GHz/subghz.fap"] = b"x"
+    with open_device(fake) as dev:
+        dev.app_start("/ext/apps/Sub-GHz/subghz.fap", "RPC")
+        with pytest.raises(FlipperError, match="crashes the Flipper"):
+            dev.app_button_press("x")
+    assert requests_of(fake, "app_button_press_request") == []
+
+
+@pytest.mark.parametrize("fork", ["Official", "Unleashed"])
+def test_subghz_press_release_is_refused_on_every_fork(fork: str) -> None:
+    """Official starts sending and sets the state to idle without stopping; Unleashed goes on until
+    a release (subghz_scene_rpc.c)."""
+    fake = FakeFlipper(fork=fork)
+    with open_device(fake) as dev:
+        dev.app_start("subghz", "RPC")
+        with pytest.raises(FlipperError, match="subghz_tx_file"):
+            dev.app_button_press_release()
+        assert requests_of(fake, "app_button_press_release_request") == []
+        assert dev.app_button_click() is False  # a plain press and release works there
+    assert len(requests_of(fake, "app_button_press_request")) == 1
+    assert len(requests_of(fake, "app_button_release_request")) == 1
+
+
+def test_mnt_only_where_it_exists() -> None:
+    """Momentum and RogueMaster mount disk images under /mnt (storage.h)."""
+    with open_device(FakeFlipper()) as dev:
+        with pytest.raises(ValueError, match="only on Momentum and RogueMaster"):
+            dev.storage_list("/mnt")
+        with pytest.raises(ValueError, match="only on Momentum and RogueMaster"):
+            dev.storage_rename("/ext/subghz/Garage.sub", "/mnt/x.sub", overwrite=True)
+    fake = FakeFlipper(fork="RM")
+    with open_device(fake) as dev:
+        fake._valid_prefix = lambda path: path.startswith(("/int", "/ext", "/mnt"))  # type: ignore[method-assign]
+        fake.fs["/mnt"], fake.fs["/mnt/a.txt"] = None, b"abc"
+        assert [e["name"] for e in dev.storage_list("/mnt")] == ["a.txt"]
+        with pytest.raises(ValueError, match="storage root"):
+            dev.storage_delete("/mnt", recursive=True)
+
+
+def test_uptime_while_an_app_runs_on_momentum() -> None:
+    """Regression: `uptime` is refused there while an app is open (CliCommandFlagDefault)."""
+    fake = FakeFlipper(fork="Momentum")
+    handlers = fake._command_handlers()
+
+    def uptime(args: str) -> None:
+        if fake.ui.running_app:
+            fake._emit_text("this command cannot be run while an application is open")
+        else:
+            FakeFlipper._cmd_uptime(fake, args)
+
+    def top(args: str) -> None:
+        assert args == "0"  # anything else runs until Ctrl+C
+        fake._emit_text("Threads: 30, ISR Time: 0.12%, Uptime: 1h2m3s\x1b[0K\r\nHeap: total 1, free 1\r\n")
+
+    fake._command_handlers = lambda: {**handlers, "uptime": uptime, "top": top}  # type: ignore[method-assign]
+    with open_device(fake) as dev:
+        assert (dev.uptime_s() or 0) < 60 and "top 0" not in fake.cli_history
+        dev.app_start("NFC")
+        assert dev.uptime_s() == 3723
+
+
+# ------------------------------------------------------------------------- desktop lock
+
+
+def momentum_lock(fake: FakeFlipper) -> list[bool]:
+    """desktop_api_is_locked() there returns the RTC flag, which only a PIN lock sets."""
+    pin = [False]
+
+    def is_locked(req: flipper_pb2.Main) -> None:
+        fake._reply(req, 0 if fake.ui.locked and pin[0] else 1)
+
+    fake._rpc_desktop_is_locked_request = is_locked  # type: ignore[method-assign]
+    return pin
+
+
+@pytest.mark.parametrize("fork", ["Momentum", "RM"])
+def test_lock_without_a_pin_on_momentum(fork: str) -> None:
+    """Regression: is_locked() replaced the "locked" broadcast by the firmware's "not locked"."""
+    fake = FakeFlipper(fork=fork)
+    momentum_lock(fake)
+    with open_device(fake) as dev:
+        assert dev.is_locked() is False and dev.lock_state() == "unknown"
+        fake.lock()
+        assert wait_until(lambda: dev.locked is True)
+        assert dev.is_locked() is True and dev.locked is True and dev.lock_state() == "locked"
+        dev.unlock()
+        assert fake.locked is False
+        assert dev.is_locked() is False and dev.lock_state() == "unlocked"
+
+
+def test_unlock_sends_the_request_whatever_the_state() -> None:
+    fake = FakeFlipper(fork="Momentum")
+    momentum_lock(fake)
+    fake._set_locked(True)  # before the session: no broadcast, and the firmware says "not locked"
+    with open_device(fake) as dev:
+        assert dev.is_locked() is False
+        dev.unlock()
+        assert fake.locked is False
+
+
+def test_pin_lock_on_momentum() -> None:
+    fake = FakeFlipper(fork="Momentum")
+    pin = momentum_lock(fake)
+    with open_device(fake) as dev:
+        pin[0] = True
+        fake.lock()
+        assert wait_until(lambda: dev.locked is True)
+        assert dev.lock_state() == "pin" and dev.is_locked() is True
+        with fake._cond:  # unlocked while no broadcast could reach us
+            fake.ui.locked = False
+        assert dev.is_locked() is False and dev.lock_state() == "unlocked"
+
+
+def test_lock_state_on_official(device: FlipperDevice, fake: FakeFlipper) -> None:
+    assert device.lock_state() == "unlocked"
+    fake.lock()
+    assert device.lock_state() == "locked"
+
+
+# ------------------------------------------------------------------------- app buttons
+
+
+def test_app_button_click_uses_the_one_shot_request(device: FlipperDevice, fake: FakeFlipper) -> None:
+    device.app_start("Infrared", "RPC")
+    assert device.app_button_click("Power") is True
+    assert device.app_button_click(index=2) is True
+    sent = [r.app_button_press_release_request for r in requests_of(fake, "app_button_press_release_request")]
+    assert [(r.args, r.index) for r in sent] == [("Power", 0), ("", 2)]
+    assert requests_of(fake, "app_button_press_request") == []
+    assert len(requests_of(fake, "system_protobuf_version_request")) == 1  # asked once
+
+
+def test_app_button_click_on_older_firmware(device: FlipperDevice, fake: FakeFlipper) -> None:
+    """protobuf 0.24 cannot decode the one-shot request and would close the session."""
+    device.protobuf_version = lambda: (0, 24)  # type: ignore[method-assign]
+    device.app_start("Infrared", "RPC")
+    assert device.app_button_click("Power") is False
+    assert requests_of(fake, "app_button_press_release_request") == []
+    assert len(requests_of(fake, "app_button_release_request")) == 1 and fake.ui.app_button is None
+
+
+def test_app_button_click_hold(device: FlipperDevice, fake: FakeFlipper) -> None:
+    device.app_start("Infrared", "RPC")
+    started = time.monotonic()
+    assert device.app_button_click("Vol_up", hold_ms=300) is False
+    assert time.monotonic() - started >= 0.28  # the Windows clock moves in steps of 16 ms
+    assert fake.ui.app_button is None and len(requests_of(fake, "app_button_release_request")) == 1
+    for bad in (-1, 60_001):
+        with pytest.raises(ValueError, match="hold_ms"):
+            device.app_button_click("Vol_up", hold_ms=bad)
+
+
+def test_app_button_click_releases_after_a_cancel(device: FlipperDevice, fake: FakeFlipper) -> None:
+    device.app_start("Infrared", "RPC")
+    device.transport.cancel_event = threading.Event()
+    threading.Timer(0.2, device.transport.cancel_event.set).start()
+    with pytest.raises(FlipperCancelled):
+        device.app_button_click("Vol_up", hold_ms=20_000)
+    assert fake.ui.app_button is None and len(requests_of(fake, "app_button_release_request")) == 1
+
+
+def test_app_button_click_releases_when_the_press_is_not_answered(device: FlipperDevice, fake: FakeFlipper) -> None:
+    device.app_start("Infrared", "RPC")
+    device.transport.default_timeout = 0.3
+    fake._rpc_app_button_press_request = lambda req: None  # type: ignore[method-assign]
+    with pytest.raises(FlipperTimeout):
+        device.app_button_click("Vol_up", hold_ms=100)
+    assert len(requests_of(fake, "app_button_release_request")) == 1
+
+
+# ------------------------------------------------------------------------- sub-ghz files
+
+KEELOQ = (
+    b"Filetype: Flipper SubGhz Key File\nVersion: 1\nFrequency: 433920000\n"
+    b"Preset: FuriHalSubGhzPresetOok650Async\nProtocol: KeeLoq\nBit: 64\n"
+    b"Key: 00 00 00 00 00 00 00 10\nManufacture: DoorHan\n"
+)
+PRINCETON = KEELOQ.replace(b"KeeLoq", b"Princeton")
+RAW = (
+    b"Filetype: Flipper SubGhz RAW File\nVersion: 1\nFrequency: 868350000\n"
+    b"Preset: FuriHalSubGhzPresetOok650Async\nProtocol: RAW\n"
+    b"RAW_Data: 500000 -500000 250000\nRAW_Data: -250000 1000000\n"
+)
+
+
+class SubGhzFake(FakeFlipper):
+    """``tx_from_file`` as subghz_cli.c does it: quoted paths where the fork reads them, and an
+    encoder that counts the key up in the file it reads (keeloq.c, princeton.c with a stale button)."""
+
+    def __init__(self, fork: str = "Official", *, quotes: bool = True, hang: str = "") -> None:
+        super().__init__(fork=fork)
+        self.quotes = quotes
+        self.hang = hang  # protocol whose transmission never ends
+        self.sent_keys: list[str] = []
+        self.restricted = False
+        self.tx: list[tuple[str, int]] = []
+
+    def _cmd_storage(self, args: str) -> None:
+        if not args.startswith("copy "):
+            super()._cmd_storage(args)
+            return
+        _, old, new = shlex.split(args)
+        if self.fs.get(new) is not None:
+            self._emit_text("Storage error: file/dir already exist\r\n")  # FSOM_CREATE_NEW
+        else:
+            self.fs[new] = self.fs[old]
+
+    def _cmd_subghz(self, args: str) -> None:
+        sub, _, rest = args.partition(" ")
+        if sub != "tx_from_file":
+            super()._cmd_subghz(args)
+            return
+        parts = shlex.split(rest) if self.quotes else rest.split(" ")
+        if len(parts) != 3:
+            self._emit_text(f"subghz tx_from_file:: illegal option -- {rest}\r\nusage: subghz tx_from_file: ...")
+            return
+        path, repeat = parts[0], int(parts[1])
+        data = self.fs.get(path)
+        if data is None:
+            self._emit_text(f"subghz tx_from_file: \x1b[0;31mError open file\x1b[0m {path}\r\n")
+            return
+        fields = dict(line.split(": ", 1) for line in data.decode().splitlines())
+        if "Key" in fields:
+            octets = fields["Key"].split()
+            octets[-1] = f"{int(octets[-1], 16) + 1:02X}"
+            self.fs[path] = data.replace(fields["Key"].encode(), " ".join(octets).encode())
+            self.sent_keys.append(octets[-1])
+        self.tx.append((path, repeat))
+        self._emit_text(
+            f"Listening at \x1b[0;33m{path}\x1b[0m. Frequency={fields['Frequency']}, Protocol={fields['Protocol']}"
+            "\r\n\r\nPress CTRL+C to stop\r\n\r\n."
+        )
+        if self.restricted:
+            self._emit_text("Transmission on this frequency is restricted in your region\r\n")
+        elif self.hang == fields["Protocol"]:
+            self._mode = "log"
+            self._log_next = None
+
+
+@pytest.mark.parametrize(
+    ("fork", "path"),
+    [
+        ("Official", "/ext/subghz/gate.sub"),
+        ("Momentum", "/ext/subghz/gate.sub"),
+        ("Unleashed", "/ext/subghz/Front Gate.sub"),  # quoted
+        ("Momentum", "/ext/subghz/Front Gate.sub"),  # copied, and the new key written back
+    ],
+)
+def test_subghz_tx_file_keeps_an_advanced_rolling_code(fork: str, path: str) -> None:
+    """Regression: the file was restored, so every transmission repeated the same rolling code and
+    the receiver ignored all but the first."""
+    fake = SubGhzFake(fork, quotes=fork != "Momentum")
+    fake.fs[path] = KEELOQ
+    with open_device(fake) as dev:
+        first, second = dev.subghz_tx_file(path), dev.subghz_tx_file(path)
+    assert fake.sent_keys == ["11", "12"]
+    assert first["sent"] is second["sent"] is True and first["path"] == path
+    assert first["counter_advanced"] is True and first["file_restored"] is False and "warning" not in first
+    assert (first["key_before"][-2:], first["key_after"][-2:]) == ("10", "11")
+    assert fake.fs[path] == KEELOQ.replace(b"00 10", b"00 12")
+    assert not [p for p in fake.fs if "mcp" in p]
+    assert path in first["output"]
+
+
+def test_subghz_tx_file_restores_a_fixed_code() -> None:
+    fake = SubGhzFake("Momentum")
+    fake.fs["/ext/a.sub"] = PRINCETON
+    with open_device(fake) as dev:
+        result = dev.subghz_tx_file("/ext/a.sub")
+    assert result["file_restored"] is True and "counter_advanced" not in result
+    assert fake.fs["/ext/a.sub"] == PRINCETON
+
+
+def test_subghz_tx_file_restores_a_rolling_code_that_was_not_sent() -> None:
+    fake = SubGhzFake()
+    fake.restricted = True
+    fake.fs["/ext/restricted.sub"] = KEELOQ
+    with open_device(fake) as dev:
+        result = dev.subghz_tx_file("/ext/restricted.sub")
+        assert result["sent"] is False and result["file_restored"] is True
+        assert fake.fs["/ext/restricted.sub"] == KEELOQ
+        fake.restricted = False  # the file name alone does not mean "restricted"
+        assert dev.subghz_tx_file("/ext/restricted.sub")["sent"] is True
+
+
+@pytest.mark.parametrize("name", ["a.sub", "a b.sub"])
+def test_subghz_tx_file_settles_the_file_after_a_cancel(name: str) -> None:
+    """The cancel event is still set then: reading the file back must not give up at once."""
+    fake = SubGhzFake("Momentum", quotes=False, hang="KeeLoq")
+    fake.fs[f"/ext/{name}"] = KEELOQ
+    with open_device(fake) as dev:
+        dev.transport.cancel_event = cancel = threading.Event()
+        original = fake._emit_text
+
+        def emit(text: str) -> None:
+            original(text)
+            if text.startswith("Listening at \x1b"):
+                threading.Timer(0.2, cancel.set).start()
+
+        fake._emit_text = emit  # type: ignore[method-assign]
+        with pytest.raises(FlipperCancelled):
+            dev.subghz_tx_file(f"/ext/{name}")
+        assert dev.transport.cancel_event is cancel
+    assert fake.fs[f"/ext/{name}"] == KEELOQ.replace(b"00 10", b"00 11")  # that code was on the air
+    assert not [p for p in fake.fs if "mcp" in p]
+
+
+def test_subghz_tx_file_failed_copy_changes_nothing() -> None:
+    fake = SubGhzFake("Momentum", quotes=False)
+    fake.fs["/ext/a b.sub"] = KEELOQ
+
+    def full(req: flipper_pb2.Main) -> None:
+        fake.fs[req.storage_write_request.path] = b"Protocol: KeeLoq\nKey: 00\n"  # cut off
+        fake._reply(req, 11)
+
+    fake._rpc_storage_write_request = full  # type: ignore[method-assign]
+    with open_device(fake) as dev:
+        with pytest.raises(RpcError):
+            dev.subghz_tx_file("/ext/a b.sub")
+    assert fake.fs["/ext/a b.sub"] == KEELOQ and fake.tx == []
+
+
+def test_subghz_tx_file_quotes_unknown_to_older_official_firmware() -> None:
+    """Official 1.4.3 reads the path up to the first space: the quoted try sends nothing."""
+    fake = SubGhzFake(quotes=False)
+    fake.fs["/ext/a b.sub"] = RAW
+    fake.fs["/ext/.mcp-tx.sub"] = b"left over"
+    with open_device(fake) as dev:
+        assert dev.subghz_tx_file("/ext/a b.sub")["sent"] is True
+    assert fake.tx == [("/ext/.mcp-tx.sub", 1)] and "/ext/.mcp-tx.sub" not in fake.fs
+
+
+def test_subghz_tx_file_validates_before_sending(device: FlipperDevice, fake: FakeFlipper) -> None:
+    fake.fs["/ext/a.sub"] = RAW
+    for args in (
+        {"path": '/ext/a" b.sub'},
+        {"path": "/ext/a.txt"},
+        {"path": "/ext/a.sub", "repeat": 0},
+        {"path": "/ext/a.sub", "repeat": 101},
+        {"path": "/ext/a.sub", "device": 2},
+        {"path": "/ext/a.sub", "repeat": 49},  # 2.5 s of air time each
+    ):
+        with pytest.raises(ValueError):
+            device.subghz_tx_file(**args)  # type: ignore[arg-type]
+    with pytest.raises(RpcError):
+        device.subghz_tx_file("/ext/no such.sub")
+    assert not any("tx_from_file" in line for line in fake.cli_history)
+
+
+def test_subghz_tx_info(device: FlipperDevice, fake: FakeFlipper) -> None:
+    fake.fs["/ext/raw.sub"] = RAW
+    fake.fs["/ext/key.sub"] = KEELOQ
+    fake.fs["/ext/bin.sub"] = KEELOQ.replace(b"KeeLoq", b"BinRAW") + b"TE: 500\nBit_RAW: 600\nBit_RAW: 400\n"
+    raw = device.subghz_tx_info("/ext/raw.sub")
+    assert raw == {
+        "path": "/ext/raw.sub",
+        "protocol": "RAW",
+        "frequency": 868350000,
+        "raw": True,
+        "repeat": 1,  # a recording is replayed as a whole
+        "air_time_s": 2.5,
+        "total_air_time_s": 2.5,
+    }
+    assert device.subghz_tx_info("/ext/raw.sub", repeat=4)["total_air_time_s"] == 10.0
+    key = device.subghz_tx_info("/ext/key.sub")
+    assert key["repeat"] == 10 and key["air_time_s"] is None and key["total_air_time_s"] is None
+    binraw = device.subghz_tx_info("/ext/bin.sub")
+    assert binraw["repeat"] == 10 and binraw["air_time_s"] == 0.5 and binraw["total_air_time_s"] == 5.0
+    with pytest.raises(RpcError):
+        device.subghz_tx_info("/ext/none.sub")
+    with pytest.raises(ValueError):
+        device.subghz_tx_info("/ext/raw.sub", repeat=0)
+    assert not any("subghz" in line for line in fake.cli_history)
+
+
+def test_subghz_tx_reads_a_large_recording_once(device: FlipperDevice, fake: FakeFlipper) -> None:
+    line = b"RAW_Data: " + b" ".join([b"100 -100"] * 250) + b"\n"
+    fake.fs["/ext/big.sub"] = RAW + line * 20
+    assert len(fake.fs["/ext/big.sub"]) > 16 * 1024
+    assert device.subghz_tx_info("/ext/big.sub")["air_time_s"] == 3.5
+    result = device.subghz_tx_file("/ext/big.sub")
+    assert result["sent"] is True and result["repeat"] == 1 and result["air_time_s"] == 3.5
+    assert len(requests_of(fake, "storage_read_request")) == 1
+    fake.fs["/ext/big.sub"] += line  # changed: read again
+    assert device.subghz_tx_info("/ext/big.sub")["air_time_s"] == 3.55
+
+
+def test_subghz_tx_timeout_follows_the_air_time(device: FlipperDevice, fake: FakeFlipper) -> None:
+    fake.fs["/ext/raw.sub"] = RAW
+    timeouts: list[float] = []
+    original = device.transport.cli
+
+    def cli(command: str, **kw: Any) -> str:
+        if "raw.sub" in command:
+            timeouts.append(kw["timeout"])
+        return original(command, **kw)
+
+    device.transport.cli = cli  # type: ignore[method-assign]
+    device.subghz_tx_file("/ext/raw.sub", repeat=40)  # 100 s: longer than the old fixed 60 s
+    device.subghz_tx_file("/ext/raw.sub")
+    assert timeouts[0] > 120 and timeouts[1] == 60
+
+
+def test_subghz_tx_file_interrupted_says_that_it_was_sent() -> None:
+    """Regression: a recording longer than the timeout ended as an error that did not say so, and
+    the caller sent it again."""
+    fake = SubGhzFake(hang="RAW")
+    fake.fs["/ext/raw.sub"] = RAW
+    with open_device(fake) as dev:
+        result = dev.subghz_tx_file("/ext/raw.sub", timeout=0.5)
+        assert result["sent"] is True and result["interrupted"] is True
+        assert "at least in part" in result["warning"] and result["frequency"] == 868350000
+        assert fake.mode == "rpc" and dev.ping()
+        fake._cmd_subghz = lambda args: setattr(fake, "_mode", "log")  # type: ignore[method-assign]
+        with pytest.raises(FlipperTimeout):  # nothing shows that it began
+            dev.subghz_tx_file("/ext/raw.sub", timeout=0.5, device=0)

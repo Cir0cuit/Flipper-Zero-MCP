@@ -33,6 +33,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from pathlib import Path
+
     from PIL import Image as _PILImage
 
 __all__ = [
@@ -52,6 +54,7 @@ __all__ = [
     "frame_to_image",
     "frame_to_png",
     "frame_to_ascii",
+    "write_gif",
     "frame_diff",
     "frame_diff_region",
     "blank_frame",
@@ -62,6 +65,7 @@ __all__ = [
     "SEND_LABEL",
     "find_send_softkey",
     "has_left_softkey",
+    "has_right_softkey",
     "find_crash_screen",
 ]
 
@@ -226,6 +230,22 @@ class ScreenFrame:
         return self._grid_cache
 
     @property
+    def inverted(self) -> bool:
+        """``True`` when the screen is drawn white on black: "Dark Mode" of Momentum and RogueMaster
+        swaps the colours in ``canvas.c``, so every pixel of the frame is inverted."""
+        return self.black_share > 0.5
+
+    @property
+    def black_share(self) -> float:
+        """Fraction of the pixels that are black (0-1)."""
+        return sum(byte.bit_count() for byte in self.data) / (FRAME_BYTES * 8)
+
+    def _normal_grid(self) -> Grid:
+        """The upright grid as the stock firmware would draw it (dark mode undone); do not mutate."""
+        grid = self._grid_ro()
+        return [[not p for p in row] for row in grid] if self.inverted else grid
+
+    @property
     def width(self) -> int:
         """Width in pixels after rotation (128 horizontal, 64 vertical)."""
         return HEIGHT if _is_vertical(self.orientation) else WIDTH
@@ -276,6 +296,19 @@ def frame_to_png(frame: ScreenFrame, scale: int = 4, **kw: tuple[int, int, int])
     out = io.BytesIO()
     img.save(out, format="PNG", optimize=True)
     return out.getvalue()
+
+
+def write_gif(frames: list[ScreenFrame], path: "Path", *, scale: int = 3) -> int:
+    """Write ``frames`` as an animated GIF with their real timing; return the file size.
+
+    Two colours, so a frame costs a few hundred bytes. The last frame is shown for one second.
+    """
+    images = [frame_to_image(f, scale).quantize(2) for f in frames]
+    times = [f.timestamp for f in frames]
+    # Viewers treat less than 20 ms as "slow"; a GIF counts in steps of 10 ms.
+    durations = [max(20, round((b - a) * 100) * 10) for a, b in zip(times, times[1:])] + [1000]
+    images[0].save(path, save_all=True, append_images=images[1:], duration=durations, loop=0, optimize=False)
+    return path.stat().st_size
 
 
 def frame_to_ascii(frame: ScreenFrame, mode: str = "blocks") -> str:
@@ -408,7 +441,7 @@ def read_pairing_code(frame: ScreenFrame) -> str | None:
     with blank pixels around them. Returns ``None`` if there is no such number or more than one
     different candidate (e.g. a custom font from a Momentum asset pack: then read the screen).
     """
-    grid = frame._grid_ro()
+    grid = frame._normal_grid()
     height, width = len(grid), len(grid[0])
     found: set[str] = set()
     for y in range(0, height - _GLYPH_HEIGHT + 1):
@@ -461,14 +494,21 @@ def _inverted_rows(glyph: tuple[str, ...]) -> list[str]:
     return ["#" * (width + 2), *inner, "#" * (width + 2)]
 
 
+def _swap_colours(pattern: list[str]) -> list[str]:
+    return [row.translate(str.maketrans("#.", ".#")) for row in pattern]
+
+
 _SEND_PATTERN = _inverted_rows(SEND_LABEL)
+#: The same softkey in dark mode (:attr:`ScreenFrame.inverted`).
+_SEND_PATTERN_DARK = _swap_colours(_SEND_PATTERN)
+_MAYBE_DARK_SHARE = 1 / 3
 
 
 def _find_pattern(frame: ScreenFrame, pattern: list[str]) -> tuple[int, int] | None:
     """Top-left ``(x, y)`` of the first exact occurrence of ``pattern`` (``#`` black, ``.`` white)."""
     grid = frame._grid_ro()
     rows = ["".join("#" if p else "." for p in row) for row in grid]
-    ph, key = len(pattern), pattern[1]  # row 1 is distinctive; row 0 is all black
+    ph, key = len(pattern), pattern[1]  # row 1 is distinctive; row 0 is all one colour
     for y in range(0, len(rows) - ph + 1):
         start = rows[y + 1].find(key)
         while start != -1:
@@ -485,8 +525,15 @@ def find_send_softkey(frame: ScreenFrame) -> tuple[int, int] | None:
     position-independent, so it finds the label in any softkey position (the Read RAW bottom
     bar, a saved key's screen) and in a highlighted menu entry. A custom font from an asset
     pack is not recognised.
+
+    The dark-mode pattern is black text on white, which on a normal screen is any plain "Send".
+    It is tried from a third of black pixels on, below the half that decides
+    :attr:`ScreenFrame.inverted`: a missed "Send" lets a key press transmit, a needless refusal
+    only asks the user.
     """
     pos = _find_pattern(frame, _SEND_PATTERN)
+    if pos is None and frame.black_share > _MAYBE_DARK_SHARE:
+        pos = _find_pattern(frame, _SEND_PATTERN_DARK)
     return None if pos is None else (pos[0] + 1, pos[1] + 1)
 
 
@@ -497,10 +544,22 @@ def has_left_softkey(frame: ScreenFrame) -> bool:
     bottom 12 rows are all black. Sub-GHz Read RAW shows it next to "Send" ("Erase" / "New");
     a saved key's transmitter screen has no left softkey.
     """
-    grid = frame._grid_ro()
-    if len(grid) < 12 or len(grid[0]) < 3:
-        return False
-    return all(grid[y][x] for y in range(len(grid) - 12, len(grid)) for x in range(3))
+    return _bottom_box(frame, slice(0, 3))
+
+
+def has_right_softkey(frame: ScreenFrame) -> bool:
+    """``True`` when the bottom-right softkey box (``elements_button_right``) is drawn.
+
+    The received-signal screen of Sub-GHz Read shows it ("Save") next to "Send"; a saved key's
+    transmitter screen, whose arrow keys transmit on custom firmware, has none.
+    """
+    return _bottom_box(frame, slice(-3, None))
+
+
+def _bottom_box(frame: ScreenFrame, columns: slice) -> bool:
+    """``columns`` of the bottom 12 rows are all black."""
+    grid = frame._normal_grid()
+    return len(grid) >= 12 and all(all(row[columns]) for row in grid[-12:])
 
 
 # ----------------------------------------------------------------------------------------------
@@ -725,15 +784,21 @@ _CRASH_TITLE_ROWS: tuple[int, ...] = (
 #: centred on (64, 50): one line stands on baseline 53, a wrapped reason's two lines on 48 and 59
 #: (three lines would run into the title rows, which then no longer match).
 _CRASH_REASON_Y0 = 41
+_ALL_BLACK_ROW = (1 << WIDTH) - 1
 _CRASH_REASON_BASELINES: tuple[tuple[int, ...], ...] = ((53,), (48, 59))
 
 
-def _frame_row(data: bytes, y: int) -> int:
-    """Row ``y`` of a horizontal frame's page data as a 128-bit mask (bit 127 = x 0)."""
+def _frame_row(data: bytes, y: int, *, flipped: bool = False) -> int:
+    """Upright row ``y`` of a horizontal frame's page data as a 128-bit mask (bit 127 = x 0).
+
+    ``flipped``: the frame is turned by 180 degrees (left-handed mode, orientation 1).
+    """
+    if flipped:
+        y = HEIGHT - 1 - y
     page = (y // 8) * WIDTH
     bit = y % 8
     value = 0
-    for x in range(WIDTH):
+    for x in range(WIDTH - 1, -1, -1) if flipped else range(WIDTH):
         value = (value << 1) | ((data[page + x] >> bit) & 1)
     return value
 
@@ -780,13 +845,22 @@ def find_crash_screen(frame: ScreenFrame) -> dict[str, str | None] | None:
     pixel too (fonts of other firmware or asset packs are not recognised). Cheap enough to run
     on every frame: the first title row with text rejects almost every other screen.
     """
-    if frame.orientation != ORIENTATION_HORIZONTAL or len(frame.data) != FRAME_BYTES:
+    if _is_vertical(frame.orientation) or len(frame.data) != FRAME_BYTES:
         return None
+    flipped = frame.orientation == ORIENTATION_HORIZONTAL_FLIP  # left-handed mode
     data = frame.data
     probe = 5  # the first title row with text
-    if _frame_row(data, _CRASH_TITLE_Y0 + probe) != _CRASH_TITLE_ROWS[probe]:
+    first = _frame_row(data, _CRASH_TITLE_Y0 + probe, flipped=flipped)
+    if first == _CRASH_TITLE_ROWS[probe]:
+        mask = 0
+    elif first ^ _ALL_BLACK_ROW == _CRASH_TITLE_ROWS[probe]:  # dark mode
+        mask = _ALL_BLACK_ROW
+    else:
         return None
     for i, expected in enumerate(_CRASH_TITLE_ROWS):
-        if _frame_row(data, _CRASH_TITLE_Y0 + i) != expected:
+        if _frame_row(data, _CRASH_TITLE_Y0 + i, flipped=flipped) ^ mask != expected:
             return None
-    return {"reason_text": _read_crash_reason(frame._grid_ro())}
+    grid = frame._grid_ro()
+    if mask:
+        grid = [[not p for p in row] for row in grid]
+    return {"reason_text": _read_crash_reason(grid)}

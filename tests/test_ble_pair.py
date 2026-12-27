@@ -18,6 +18,7 @@ import pytest
 from flipper_zero_mcp import ble, ble_pair
 from flipper_zero_mcp.ble import BleDeviceInfo, scan_flippers
 from flipper_zero_mcp.errors import FlipperError, FlipperNotFound, FlipperNotPaired, FlipperUnsupported
+from tests.conftest import needs_bluetooth
 
 ADDR = "80:E1:26:AA:BB:CC"
 
@@ -34,6 +35,7 @@ def test_normalize_pin(raw: Any, expected: str | None) -> None:
     assert ble_pair.normalize_pin(raw) == expected
 
 
+@needs_bluetooth
 def test_bad_address_is_rejected() -> None:
     with pytest.raises(ValueError, match="not a Bluetooth address"):
         ble_pair.pair("Flipper", lambda: "123456")
@@ -43,13 +45,18 @@ def test_bad_address_is_rejected() -> None:
 
 def test_unsupported_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ble_pair.sys, "platform", "darwin")
-    with pytest.raises(FlipperUnsupported, match="Settings > Bluetooth"):
+    with pytest.raises(FlipperUnsupported, match="over USB"):
         ble_pair.pair(ADDR, lambda: "123456")
+    with pytest.raises(FlipperUnsupported, match="over USB"):  # what macOS gives as the address
+        ble_pair.pair("6A2C1F9E-0D3B-4C55-9E0A-1B2C3D4E5F60", lambda: "123456")
     with pytest.raises(FlipperUnsupported):
         ble_pair.unpair(ADDR)
     with pytest.raises(FlipperUnsupported):
         ble_pair.is_bonded(ADDR)
     assert ble_pair.bonded_flippers() == []
+    monkeypatch.setattr(ble_pair.sys, "platform", "freebsd14")
+    with pytest.raises(FlipperUnsupported, match="Settings > Bluetooth"):
+        ble_pair.pair(ADDR, lambda: "123456")
 
 
 # ------------------------------------------------------------------------------ fake WinRT

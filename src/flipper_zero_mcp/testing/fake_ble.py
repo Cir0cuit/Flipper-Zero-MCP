@@ -23,7 +23,14 @@ Modelled exactly (the transport must cope with all of it):
   Output while the host is not subscribed is lost (counted in ``lost_indications``).
 * Authentication: with ``bonded=False`` every serial/DIS/BAS access raises an "Insufficient
   Authentication" error and no RPC session opens.
-* RPC status characteristic: little-endian 0/1; writing a first byte 0 restarts BLE (link drops).
+* The flow-control characteristic reads as the value notified last (:attr:`flow_control`), not as
+  the credits left: the buffer size while an RPC session is open, 0 without one.
+* RPC status characteristic: little-endian 0/1; writing a first byte 0 restarts BLE (link drops),
+  but only while an RPC session is open.
+* PIN lock (:meth:`FakeBlePeripheral.pin_lock`, :meth:`~FakeBlePeripheral.pin_unlock`): with
+  ``rpc_while_locked`` the session goes on (official, Unleashed). Without it (Momentum and
+  RogueMaster by default) the Flipper closes the session, notifies 0 credits, keeps the link and
+  opens no session, not on a new link either, until the unlock opens one on the link that is up.
 * A decode error (``ERROR_DECODE`` on id 0) and a reboot or crash of the Flipper drop the link.
   ``stop_session`` is answered and changes nothing (as over BLE).
 * A link drop does not cancel what was already written: the RPC engine runs those bytes, then
@@ -35,8 +42,11 @@ Modelled exactly (the transport must cope with all of it):
   BlueZ keeps one after pairing or after a program exited without disconnecting): the Flipper
   does not advertise, so a client made from a bare address gets "device not found"; a client
   made from a device object (anything with an ``address`` attribute, like bleak's ``BLEDevice``)
-  takes the link over. A link another program is using is not modelled: the transport decides
-  from BlueZ's objects, before it makes a client, to leave such a link alone.
+  takes the link over, with the RPC session that runs on it: :meth:`FakeBlePeripheral.leave_link`
+  lets the connected client's program die, and a half-sent frame stays in the session's buffer.
+  :meth:`FakeBlePeripheral.end_os_link` ends the link as BlueZ's ``Disconnect`` does. A link
+  another program is using is not modelled: the transport decides from BlueZ's objects, before it
+  makes a client, to leave such a link alone.
 """
 
 from __future__ import annotations
@@ -63,6 +73,7 @@ from flipper_zero_mcp.ble import (
     DIS_SOFTWARE_REVISION_UUID,
     RPC_BUFFER_SIZE,
 )
+from flipper_zero_mcp.firmware import Fork, fork_of
 from flipper_zero_mcp.testing.fake_flipper import FakeFlipper
 
 __all__ = ["FakeBleakClient", "FakeBleakError", "FakeBlePeripheral", "FakeCharacteristic"]
@@ -148,6 +159,8 @@ class FakeBleakClient:
     async def write_gatt_char(self, uuid: str, data: bytes | bytearray | memoryview, response: bool | None = None) -> None:
         uuid = uuid.lower()
         payload = bytes(data)
+        if uuid == CHAR_TO_FLIPPER_UUID:
+            self.peripheral.acknowledged.append(bool(response))
         if self.peripheral.refill_before_response and uuid == CHAR_TO_FLIPPER_UUID:
             # The write response comes only after the Flipper consumed the bytes, so a refill
             # notification overtakes it.
@@ -205,7 +218,8 @@ class FakeBlePeripheral:
 
     Args:
         flipper: RPC engine to use; a new :class:`FakeFlipper` (shut down with this object) if None.
-        address, name, color, rssi: advertisement data.
+        address, name, color, rssi: advertisement data (Momentum and RogueMaster advertise the
+            bare name, without ``"Flipper "``).
         mtu: ATT MTU the connection negotiates (the Flipper allows at most 414).
         mtu_delay: seconds after connecting until ``mtu_size`` reports ``mtu`` (23 before).
         bonded: the host has a valid bond (else authentication errors, no RPC session).
@@ -213,6 +227,8 @@ class FakeBlePeripheral:
         buffer_size: RPC input buffer = credit window (1024 on the real firmware).
         refill_before_response: the refill notification arrives before the write response.
         refill_delay: extra seconds before a refill notification (a slow SD card).
+        rpc_while_locked: the RPC session survives a PIN lock; by default as the fork of
+            ``flipper`` does it.
         battery_level, charging, software_revision, hardware_target, rpc_version: GATT values.
 
     Assertion state: :attr:`writes` (sizes), :attr:`overruns`, :attr:`indications` (sizes),
@@ -220,7 +236,7 @@ class FakeBlePeripheral:
     :attr:`rpc_status_writes`, :attr:`dropped_writes`, :attr:`lost_indications`.
     Fault injection: :meth:`drop_link`, :meth:`inject_indication`, :attr:`stall_credits`,
     :attr:`fail_next_write`, :attr:`lose_next_write_response`, :attr:`advertising`,
-    :attr:`os_link`, :attr:`bonded`.
+    :attr:`os_link`, :meth:`leave_link`, :meth:`pin_lock`, :attr:`bonded`.
     """
 
     def __init__(
@@ -244,6 +260,7 @@ class FakeBlePeripheral:
         hardware_target: str = "7",
         rpc_version: str = "0.25",
         advertising: bool = True,
+        rpc_while_locked: bool | None = None,
     ) -> None:
         self._own_flipper = flipper is None
         self.flipper = flipper if flipper is not None else FakeFlipper(name=name.removeprefix("Flipper ") or "Fakey")
@@ -264,6 +281,9 @@ class FakeBlePeripheral:
         self.hardware_target = hardware_target
         self.rpc_version = rpc_version
         self.advertising = advertising
+        if rpc_while_locked is None:
+            rpc_while_locked = fork_of(self.flipper.fork) not in (Fork.MOMENTUM, Fork.ROGUEMASTER)
+        self.rpc_while_locked = rpc_while_locked
         #: The computer's Bluetooth service holds a link no program uses: no advertising, and
         #: only a client made from a device object connects (it takes the link; then cleared).
         self.os_link = False
@@ -277,6 +297,8 @@ class FakeBlePeripheral:
 
         # assertion state
         self.writes: list[int] = []
+        #: For each write of RPC bytes: whether it asked for a response.
+        self.acknowledged: list[bool] = []
         self.overruns: list[tuple[int, int]] = []
         self.indications: list[int] = []
         self.credit_notifications = 0
@@ -295,6 +317,9 @@ class FakeBlePeripheral:
         self._flipper_session = 0
         self._session_due: float | None = None
         self.credits = 0
+        #: Value of the flow-control characteristic: the one notified last.
+        self.flow_control = 0
+        self._pin_locked = False
         self._subs: dict[str, Callable[..., Any]] = {}
         #: ``(connection, sequence number, written bytes)``; ``None`` for the bytes closes the session.
         self._input: collections.deque[tuple[int, int, bytes | None]] = collections.deque()
@@ -338,6 +363,54 @@ class FakeBlePeripheral:
         if client is not None:
             self._detach(client, reason)
 
+    def pin_lock(self) -> None:
+        """Lock the Flipper with a PIN (see the module docstring for what the forks do)."""
+        notify = None
+        with self._cond:
+            self._pin_locked = True
+            if not self.rpc_while_locked:
+                self._session_due = None
+                if self._session_open:
+                    flow = self._subs.get(CHAR_FLOW_CONTROL_UUID)
+                    if self._client is not None and flow is not None:
+                        notify = (self._client, flow)
+                    self._close_session()
+        self.wait_idle()
+        if notify is not None:
+            notify[0]._deliver(notify[1], CHAR_FLOW_CONTROL_UUID, bytes(4), wait=None)
+        self.flipper.ui.pin_locked = True  # not the lock without PIN, which Momentum does not report
+        self.flipper.locked = True
+
+    def pin_unlock(self) -> None:
+        """Unlock the Flipper on the device; a session the lock closed is replaced by a new one."""
+        self.flipper.locked = False
+        with self._cond:
+            self._pin_locked = False
+            if (self._client is not None or self.os_link) and self.bonded and not self._session_open:
+                self._session_due = time.monotonic()
+                self._cond.notify_all()
+
+    def leave_link(self) -> None:
+        """The connected program dies: the computer keeps the link, the RPC session stays as it is."""
+        with self._cond:
+            client = self._client
+            if client is None:
+                raise RuntimeError("no client is connected")
+            client._connected = False
+            self._client = None
+            self._subs = {}
+            self.os_link = True
+
+    def end_os_link(self, reason: str = "the computer ended the link") -> None:
+        """The computer's Bluetooth service ends the link it held; the Flipper advertises again."""
+        with self._cond:
+            if not self.os_link:
+                return
+            self.os_link = False
+            self._session_due = None
+            self._close_session()
+            self.disconnect_reasons.append(reason)
+
     def inject_indication(self, data: bytes) -> None:
         """Deliver raw bytes as one indication (e.g. garbage to test stream errors)."""
         with self._cond:
@@ -360,6 +433,7 @@ class FakeBlePeripheral:
     def shutdown(self) -> None:
         """Disconnect, stop the threads once the written bytes ran (and the owned FakeFlipper)."""
         self.drop_link("peripheral shut down")
+        self.end_os_link("peripheral shut down")
         with self._cond:
             self._stop = True
             self._cond.notify_all()
@@ -383,16 +457,20 @@ class FakeBlePeripheral:
                 raise FakeBleakDeviceNotFoundError(f"Device with address {client.address} was not found.")
             if client.address.upper() != self.address:
                 raise FakeBleakDeviceNotFoundError(f"Device with address {client.address} was not found.")
+            joined = self.os_link and self._session_open
             self.os_link = False
-            self._conn += 1
             self._client = client
             client._connected = True
             client._connected_at = time.monotonic()
             self.connects += 1
             self._subs = {}
+            if joined:  # the link was up all along: same connection, same session
+                self._cond.notify_all()
+                return
+            self._conn += 1
             self.credits = 0
             self._session_open = False
-            if self.bonded:
+            if self.bonded and (self.rpc_while_locked or not self._pin_locked):
                 self._session_due = time.monotonic() + max(0.0, self.session_open_delay)
             self._cond.notify_all()
 
@@ -400,20 +478,34 @@ class FakeBlePeripheral:
         """The link is encrypted: the RPC session opens and the credits become the buffer size."""
         session = self.flipper.ble_session_open()
         with self._cond:
-            if self._client is None:
+            client = self._client
+            if client is None and not self.os_link:
                 return
             self._flipper_session = session
             self._session_open = True
-            self.credits = self.buffer_size
-            client = self._client
+            self.credits = self.flow_control = self.buffer_size
             flow = self._subs.get(CHAR_FLOW_CONTROL_UUID)
             status = self._subs.get(CHAR_RPC_STATUS_UUID)
             self._cond.notify_all()
+        if client is None:
+            return
         if flow is not None:
             self.credit_notifications += 1
             client._deliver(flow, CHAR_FLOW_CONTROL_UUID, self.buffer_size.to_bytes(4, "big"), wait=None)
         if status is not None:
             client._deliver(status, CHAR_RPC_STATUS_UUID, (1).to_bytes(4, "little"), wait=None)
+
+    def _close_session(self) -> None:
+        """Close the RPC session behind the writes still queued (caller holds the lock).
+
+        The firmware's RPC thread reads everything already in its buffer before it acts on the
+        close.
+        """
+        self._session_open = False
+        self.credits = self.flow_control = 0
+        self._enqueued += 1
+        self._input.append((self._conn, self._enqueued, None))
+        self._cond.notify_all()
 
     def _detach(self, client: FakeBleakClient, reason: str) -> None:
         with self._cond:
@@ -421,16 +513,10 @@ class FakeBlePeripheral:
                 return
             self._client = None
             client._connected = False
-            self._session_open = False
             self._session_due = None
-            self.credits = 0
             self._subs = {}
-            # The firmware's RPC thread reads everything already in its buffer before it acts on
-            # the disconnect, so the session closes behind the writes that are still queued.
-            self._enqueued += 1
-            self._input.append((self._conn, self._enqueued, None))
+            self._close_session()
             self.disconnect_reasons.append(reason)
-            self._cond.notify_all()
         logger.debug("fake BLE link dropped: %s", reason)
         client._notify_disconnected()
 
@@ -470,7 +556,7 @@ class FakeBlePeripheral:
         with self._cond:
             self._require(client, uuid)
             if uuid == CHAR_FLOW_CONTROL_UUID:
-                return self.credits.to_bytes(4, "big")
+                return self.flow_control.to_bytes(4, "big")
             if uuid == CHAR_RPC_STATUS_UUID:
                 return (1 if self._session_open else 0).to_bytes(4, "little")
             if uuid in (CHAR_FROM_FLIPPER_UUID, CHAR_TO_FLIPPER_UUID):
@@ -502,7 +588,7 @@ class FakeBlePeripheral:
             self._require(client, uuid)
             if uuid == CHAR_RPC_STATUS_UUID:
                 self.rpc_status_writes.append(data)
-                if data and data[0] == 0:
+                if data and data[0] == 0 and self._session_open:  # else the firmware has no handler
                     self.restarts += 1
                     drop = "RPC restart requested (BLE stack restarts)"
                 seq = 0
@@ -576,23 +662,22 @@ class FakeBlePeripheral:
             refill: tuple[FakeBleakClient, Callable[..., Any]] | None = None
             drop: tuple[FakeBleakClient, str] | None = None
             with self._cond:
-                if conn == self._conn and self._client is not None:
+                if conn == self._conn and self._session_open:
                     if mode != "rpc":
                         reason = "the Flipper could not decode RPC data" if mode == "rpc_closing" else "Flipper rebooted"
-                        drop = (self._client, reason)
+                        if self._client is not None:
+                            drop = (self._client, reason)
                     elif self.credits == 0 and not self._input and not self.stall_credits:
                         cb = self._subs.get(CHAR_FLOW_CONTROL_UUID)
                         if self.refill_delay <= 0:
-                            self.credits = self.buffer_size
-                            if cb is not None:
-                                refill = (self._client, cb)
-                        else:
-                            refill = (self._client, cb) if cb is not None else None
+                            self.credits = self.flow_control = self.buffer_size
+                        if cb is not None and self._client is not None:
+                            refill = (self._client, cb)
             if refill is not None and self.refill_delay > 0:
                 time.sleep(self.refill_delay)
                 with self._cond:
-                    if refill[0] is self._client and self.credits == 0:
-                        self.credits = self.buffer_size
+                    if refill[0] is self._client and self._session_open and self.credits == 0:
+                        self.credits = self.flow_control = self.buffer_size
                     else:
                         refill = None
             if refill is not None:
@@ -626,15 +711,22 @@ class FakeBlePeripheral:
             data = self.flipper.ble_take(size, 0.05, session)
             if data is None:
                 with self._cond:
-                    gone = conn == self._conn and self._client is client and self._session_open
+                    # Not when only an earlier session ended (PIN lock, restart) and a new one is open.
+                    gone = (
+                        conn == self._conn
+                        and self._client is client
+                        and self._session_open
+                        and self._flipper_session == session
+                    )
                 if gone:
                     self._detach(client, "Flipper rebooted or crashed")
                 continue
             if not data:
                 continue
             with self._cond:
-                if conn != self._conn or self._client is not client:
+                if conn != self._conn or self._client is None:
                     continue
+                client = self._client  # another one if it took the link over meanwhile (leave_link)
                 cb = self._subs.get(CHAR_FROM_FLIPPER_UUID)
             if cb is None:
                 self.lost_indications += 1

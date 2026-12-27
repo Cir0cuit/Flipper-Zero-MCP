@@ -63,6 +63,10 @@ _NFC_APP_RUNNING = "NFC app is running"
 _RPC_START_COMMAND = b"start_rpc_session\r"
 _RPC_START_ECHO = b"start_rpc_session\r\n"
 _RPC_START_ERROR = b"Session start error"
+_RPC_REFUSED = (
+    "Flipper refused to start an RPC session (Session start error). Momentum and RogueMaster do this while "
+    "the Flipper is locked with a PIN: ask the user to unlock it on the device"
+)
 _CTRL_C = b"\x03"
 
 # Timings (seconds).
@@ -74,21 +78,42 @@ _OPEN_PROMPT_TIMEOUT = 3.0
 _OPEN_NUDGE_INTERVAL = 1.0
 _DRAIN_QUIET = 0.1
 _DRAIN_MAX = 1.0
+#: How often a cancellable request looks at ``cancel_event`` while it waits for a reply.
+_CANCEL_POLL = 0.25
 _RPC_START_TIMEOUT = 3.0
+#: For the answer to an RPC request. It takes up to 8 s while the Flipper sends its device information to a
+#: second program over Bluetooth, which happens after that one connects.
+_RPC_TIMEOUT = 12.0
 _STOP_SESSION_TIMEOUT = 2.0
 _STOP_PROMPT_RETRY = 0.5
 _STOP_PROMPT_ATTEMPTS = 4
 _ANSWER_QUIET = 0.3
 _INTERRUPT_PROMPT_TIMEOUT = 2.0
+#: Without a prompt this long after Ctrl+C, several are sent at once: a command with nested loops
+#: consumes one per loop (``subghz tx_from_file`` of a RAW file goes on with its next replay).
+_INTERRUPT_RETRY = 0.5
+_INTERRUPT_BURST = 3
 _REOPEN_DELAY = 0.15
 _READER_JOIN_TIMEOUT = 2.0
 _READ_CHUNK = 4096
+
+#: Characters of a command's partial output kept in a timeout or cancel error (start and end).
+_PARTIAL_HEAD = 3000
+_PARTIAL_TAIL = 5000
 
 _ANSI_RE = re.compile(
     r"\x1b\[[0-9;?]*[ -/]*[@-~]"  # CSI sequences (colours, cursor movement)
     r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC sequences
     r"|\x1b[@-Z\\-_]"  # two-byte escapes
 )
+
+
+def _clip_partial(text: str) -> str:
+    """Shorten the partial output of a failed command to its start and end (it goes into an error)."""
+    omitted = len(text) - _PARTIAL_HEAD - _PARTIAL_TAIL
+    if omitted <= 0:
+        return text
+    return f"{text[:_PARTIAL_HEAD]}\n... [{omitted} characters omitted] ...\n{text[-_PARTIAL_TAIL:]}"
 
 
 class Mode(enum.Enum):
@@ -262,7 +287,7 @@ class FlipperTransport:
         port: str | None = None,
         *,
         serial_factory: Callable[[str], Any] | None = None,
-        default_timeout: float = 5.0,
+        default_timeout: float = _RPC_TIMEOUT,
     ) -> None:
         self._port = port
         self._serial_factory = serial_factory or _default_serial_factory
@@ -280,8 +305,12 @@ class FlipperTransport:
         self._reader_stop = threading.Event()
         self._replies: queue.Queue[flipper_pb2.Main | _Disconnect] = queue.Queue()
         self._expected_id: int | None = None
+        #: When a reply to an earlier (cancelled or timed out) request last arrived.
+        self._stale_reply_at = 0.0
         self._route_lock = threading.Lock()
         self._rpc_broken = False
+        #: "Session start error" arrived after the reader thread had taken over the port.
+        self._rpc_refused = False
         self._in_transition = False
 
         self._listeners_lock = threading.Lock()
@@ -474,13 +503,15 @@ class FlipperTransport:
         ser = self._require_open()
         try:
             ser.write(data)
+            # Counted before flush(): when that fails the bytes may have arrived, and a call that
+            # may have reached the Flipper must not be repeated.
+            self.write_count += 1
             flush = getattr(ser, "flush", None)
             if callable(flush):
                 flush()
         except Exception as exc:
             self._mark_disconnected(exc)
             raise _link_error("Serial write failed", exc) from exc
-        self.write_count += 1
 
     def _drain(self, quiet: float = _DRAIN_QUIET, max_time: float = _DRAIN_MAX) -> bytes:
         """Read until the line is quiet for ``quiet`` seconds (at most ``max_time``); return the bytes."""
@@ -521,6 +552,15 @@ class FlipperTransport:
                 cb()
             except Exception:
                 logger.exception("disconnect listener %r failed", cb)
+
+    def abort(self) -> None:
+        """Kill the link without waiting for :attr:`lock`; a blocked call then ends with
+        :class:`FlipperDisconnected`.
+
+        For a call that did not stop after it was cancelled. Use :meth:`close` otherwise.
+        """
+        if self._mode is not Mode.CLOSED:
+            self._mark_disconnected(FlipperDisconnected("the call was cancelled and did not stop in time"))
 
     # ------------------------------------------------------------------ CLI
 
@@ -639,10 +679,10 @@ class FlipperTransport:
         Switches to CLI mode if needed (running the ``on_rpc_stop`` hooks first) and stays there.
 
         Args:
-            command: command line without terminator; printable ASCII only (``0x20``-``0x7E``). The
-                firmware line editor treats TAB as command-name completion and silently drops
-                bytes >= 0x7F (``cli_shell_line.c``), so anything else would make the device run
-                a different line than the one given.
+            command: command line without terminator; printable ASCII only (``0x20``-``0x7E``).
+                Surrounding spaces are not sent. The firmware line editor treats TAB as
+                command-name completion and silently drops bytes >= 0x7F (``cli_shell_line.c``),
+                so anything else would make the device run a different line than the one given.
             timeout: maximum seconds to wait for the prompt (ignored when ``interrupt_after`` is set).
             interrupt_after: for streaming commands: collect output for this many seconds, then send
                 Ctrl+C and wait for the prompt.
@@ -658,7 +698,8 @@ class FlipperTransport:
 
         Raises:
             ValueError: invalid command.
-            FlipperTimeout: no prompt in time (Ctrl+C was sent; the message includes partial output).
+            FlipperTimeout: no prompt in time (Ctrl+C was sent; the message includes the start and
+                the end of the partial output, ``partial_output`` all of it).
             FlipperCancelled: :attr:`cancel_event` was set (Ctrl+C was sent).
             FlipperDisconnected: the port died.
         """
@@ -671,6 +712,9 @@ class FlipperTransport:
             )
         if answer is not None and (len(answer) != 1 or not _is_printable_ascii(answer)):
             raise ValueError("answer must be exactly one printable ASCII character, e.g. 'y' or 'n'")
+        # A line of spaces is not echoed with a CR LF like a command: it would wait for the timeout,
+        # and Momentum then inserts the next line past the end of its own (cli_shell_line.c).
+        command = command.strip()
         shortest = min(len(p) for p in prompts)
         echo = command.encode("utf-8")
         has_echo = bool(command)
@@ -728,20 +772,31 @@ class FlipperTransport:
         )
         self._write_raw(_CTRL_C)
         end = time.monotonic() + _INTERRUPT_PROMPT_TIMEOUT
+        retry = time.monotonic() + _INTERRUPT_RETRY
+        bursts = 0
         while not done() and time.monotonic() < end:
             buf += self._read_raw()
+            if time.monotonic() >= retry and not done():
+                self._write_raw(_CTRL_C * _INTERRUPT_BURST)
+                bursts += 1
+                retry += _INTERRUPT_RETRY
         partial = _clean_cli_output(bytes(buf), strip=strip, has_echo=has_echo, prompts=prompts)
         if done() and interrupted:
             # A command that ended just before the Ctrl+C left the byte to the shell, which then
             # prints '^C' and another prompt: swallow that so the next command starts clean.
             late = self._drain(quiet=0.15, max_time=0.5)
-            return partial, matched() or b"", not any(p in late for p in prompts)
+            return partial, matched() or b"", bursts > 0 or not any(p in late for p in prompts)
         if not done():
             self._resync_cli()
+        elif bursts:
+            self._drain(quiet=0.15, max_time=0.5)  # the shell answers each spare Ctrl+C with a prompt
+        shown = _clip_partial(partial)
         if cancelled:
-            raise FlipperCancelled(f"CLI command {command!r} cancelled (Ctrl+C sent); partial output:\n{partial}")
+            raise FlipperCancelled(f"CLI command {command!r} cancelled (Ctrl+C sent); partial output:\n{shown}")
         what = f"interrupted after {interrupt_after} s" if interrupted else f"timed out after {timeout} s"
-        raise FlipperTimeout(f"CLI command {command!r} {what}; partial output:\n{partial}")
+        error = FlipperTimeout(f"CLI command {command!r} {what}; partial output:\n{shown}")
+        error.partial_output = partial
+        raise error
 
     def _resync_cli(self) -> None:
         """Try to get back to a clean prompt; reopen the port as a last resort."""
@@ -786,6 +841,13 @@ class FlipperTransport:
                 self._run_hooks(self._start_hooks, "on_rpc_start")
             finally:
                 self._in_transition = False
+            if self._rpc_refused:
+                self._stop_reader()
+                self._decoder.clear()
+                self._rpc_broken = False
+                self._mode = Mode.CLI
+                self._resync_cli()  # the hooks' requests were typed into the shell
+                raise FlipperError(_RPC_REFUSED)
 
     def _enter_rpc(self) -> None:
         try:
@@ -802,13 +864,21 @@ class FlipperTransport:
                 leftover = bytes(buf[idx + len(_RPC_START_ECHO) :])
                 break
             if _RPC_START_ERROR in buf:
-                raise FlipperError("Flipper refused to start an RPC session (Session start error)")
+                raise FlipperError(_RPC_REFUSED)
             if time.monotonic() >= end:
                 raise FlipperTimeout(f"no echo for start_rpc_session within {_RPC_START_TIMEOUT:.0f} s")
-        if leftover.startswith(b"Session start error"):
-            raise FlipperError("Flipper refused to start an RPC session (Session start error)")
+        # The command runs in a thread of its own, so its refusal comes a moment after the echo. A
+        # session that did start stays silent until the first request.
+        while len(leftover) < len(_RPC_START_ERROR) and _RPC_START_ERROR.startswith(leftover):
+            chunk = self._read_raw()
+            if not chunk:
+                break
+            leftover += chunk
+        if leftover.startswith(_RPC_START_ERROR):
+            raise FlipperError(_RPC_REFUSED)
         self._decoder.clear()
         self._rpc_broken = False
+        self._rpc_refused = False
         self._mode = Mode.RPC
         self._start_reader(leftover)
         logger.debug("entered RPC mode")
@@ -922,6 +992,7 @@ class FlipperTransport:
         parts: list[flipper_pb2.Main] | None = None,
         on_sent: Callable[[int], None] | None = None,
         on_reply: Callable[[flipper_pb2.Main], None] | None = None,
+        cancellable: bool = False,
     ) -> list[flipper_pb2.Main]:
         """Send an RPC request and return all reply parts (at least one).
 
@@ -933,11 +1004,15 @@ class FlipperTransport:
                 ``has_next=True`` on all but the last.
             on_sent: called with the index of each request part once it was written (progress).
             on_reply: called with each successful reply part as it arrives (progress).
+            cancellable: stop waiting when :attr:`cancel_event` is set. The Flipper still finishes
+                the request; its late replies are dropped, and as long as they keep coming the next
+                request goes on waiting for its own answer.
 
         Raises:
             RpcError: a reply part has ``command_status != OK``.
             FlipperTimeout: no (further) reply in time.
             FlipperDisconnected: the link died.
+            FlipperCancelled: cancelled while waiting (only with ``cancellable``).
         """
         with self.lock:
             self.ensure_rpc()
@@ -947,6 +1022,7 @@ class FlipperTransport:
                 self.default_timeout if timeout is None else timeout,
                 on_sent=on_sent,
                 on_reply=on_reply,
+                cancellable=cancellable,
             )
 
     def _request_locked(
@@ -957,6 +1033,7 @@ class FlipperTransport:
         *,
         on_sent: Callable[[int], None] | None = None,
         on_reply: Callable[[flipper_pb2.Main], None] | None = None,
+        cancellable: bool = False,
     ) -> list[flipper_pb2.Main]:
         if self._mode is not Mode.RPC:
             raise FlipperDisconnected("Flipper is not in RPC mode")
@@ -994,18 +1071,38 @@ class FlipperTransport:
                         if not early.has_next:
                             return replies
             while True:
-                try:
-                    item = self._replies.get(timeout=timeout)
-                except queue.Empty:
-                    raise FlipperTimeout(f"no reply to RPC {content} (id {cid}) within {timeout:g} s") from None
-                if isinstance(item, _Disconnect):
-                    raise item.error
+                item = self._await_reply(timeout, cancellable)
+                if item is None:
+                    raise FlipperTimeout(f"no reply to RPC {content} (id {cid}) within {timeout:g} s")
                 self._check_reply(item, replies, on_reply)
                 if not item.has_next:
                     return replies
         finally:
             with self._route_lock:
                 self._expected_id = None
+
+    def _await_reply(self, timeout: float, cancellable: bool) -> flipper_pb2.Main | None:
+        """The next reply part, or ``None`` after ``timeout`` s without a sign of life.
+
+        Replies to an earlier, abandoned request count as a sign of life: the Flipper handles
+        requests in order, so ours is answered after them.
+        """
+        start = time.monotonic()
+        while True:
+            now = time.monotonic()
+            remaining = max(start, self._stale_reply_at) + timeout - now
+            if remaining <= 0:
+                return None
+            event = self.cancel_event if cancellable else None
+            if event is not None and event.is_set():
+                raise FlipperCancelled("operation cancelled")
+            try:
+                item = self._replies.get(timeout=remaining if event is None else min(remaining, _CANCEL_POLL))
+            except queue.Empty:
+                continue
+            if isinstance(item, _Disconnect):
+                raise item.error
+            return item
 
     def _poll_reply(self) -> flipper_pb2.Main | None:
         try:
@@ -1076,6 +1173,7 @@ class FlipperTransport:
     def _reader_loop(self, ser: Any, stop: threading.Event, initial: bytes) -> None:
         logger.debug("RPC reader started")
         pending = initial
+        head = b""  # what came first: an even later refusal is text, not frames
         while not stop.is_set():
             if pending:
                 data, pending = pending, b""
@@ -1090,6 +1188,13 @@ class FlipperTransport:
                     break
             if not data or stop.is_set():
                 continue
+            if len(head) < len(_RPC_START_ERROR):
+                head += data
+                if head.startswith(_RPC_START_ERROR):
+                    logger.error("the Flipper refused to start an RPC session")
+                    self._rpc_refused = self._rpc_broken = True
+                    self._replies.put(_Disconnect(FlipperError(_RPC_REFUSED)))
+                    break
             try:
                 messages = self._decoder.feed(bytes(data))
             except FlipperError as exc:
@@ -1124,4 +1229,5 @@ class FlipperTransport:
             if msg.command_id == expected:
                 self._replies.put(msg)
                 return
+            self._stale_reply_at = time.monotonic()
         logger.debug("dropping RPC message with unexpected id %d (%s)", msg.command_id, msg.WhichOneof("content"))

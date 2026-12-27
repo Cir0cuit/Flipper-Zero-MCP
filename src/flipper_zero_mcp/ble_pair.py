@@ -16,7 +16,7 @@ pairing agent", MIT licence) and the Flipper research notes:
 
 Platform modules (pywinrt, dbus-fast, bleak) are imported lazily, so the package imports on
 every OS. Elsewhere, and when the in-app ceremony fails, the error explains how to pair in the
-OS settings (:data:`flipper_zero_mcp.ble.PAIRING_HELP`).
+OS settings (:data:`flipper_zero_mcp.ble.PAIRING_HELP`); on macOS it says to use USB.
 
 All functions are synchronous and run their own event loop in a worker thread.
 """
@@ -32,7 +32,7 @@ from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any, Optional
 
-from flipper_zero_mcp.ble import PAIRING_HELP, BleDeviceInfo, is_flipper_advertisement, run_async
+from flipper_zero_mcp.ble import MACOS_HELP, PAIRING_HELP, BleDeviceInfo, is_flipper_advertisement, run_async
 from flipper_zero_mcp.errors import FlipperError, FlipperNotFound, FlipperNotPaired, FlipperUnsupported
 
 __all__ = ["PinProvider", "bonded_flippers", "is_bonded", "normalize_pin", "pair", "unpair"]
@@ -68,6 +68,8 @@ def normalize_pin(pin: Any) -> Optional[str]:
 
 
 def _check_address(address: str) -> str:
+    if sys.platform == "darwin":
+        raise FlipperUnsupported(MACOS_HELP)  # first: macOS has no such address to give
     if not isinstance(address, str):
         raise ValueError("address must be a string")
     addr = address.strip().upper()

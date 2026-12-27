@@ -22,7 +22,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from flipper_zero_mcp import keyboard
@@ -35,9 +35,9 @@ from flipper_zero_mcp.errors import (
     RpcAppActive,
     RpcError,
 )
+from flipper_zero_mcp.firmware import Fork, canonical_app, fork_of
 from flipper_zero_mcp.proto import (
     application_pb2,
-    desktop_pb2,
     flipper_pb2,
     gpio_pb2,
     gui_pb2,
@@ -56,8 +56,10 @@ __all__ = [
     "INPUT_KEYS",
     "INPUT_TYPES",
     "MAX_APP_BUTTON_ARGS_BYTES",
+    "MAX_APP_BUTTON_HOLD_MS",
     "MAX_PATH_LENGTH",
     "STORAGE_CHUNK_SIZE",
+    "SUBGHZ_TX_MAX_AIR_TIME_S",
     "UNKNOWN_APP",
     "FlipperDevice",
 ]
@@ -75,6 +77,9 @@ MAX_APP_BUTTON_ARGS_BYTES = 512
 static nanopb string (``application.options``: ``max_length:512``, no ``FT_POINTER``). A longer
 string fails to decode, which kills the whole RPC session (``rpc.c``: ERROR_DECODE + close)."""
 
+MAX_APP_BUTTON_HOLD_MS = 60_000
+"""Longest hold of :meth:`FlipperDevice.app_button_click` (milliseconds)."""
+
 GPIO_PINS: tuple[str, ...] = ("PC0", "PC1", "PC3", "PB2", "PB3", "PA4", "PA6", "PA7")
 """GPIO header pins controllable over RPC (``PB_Gpio.GpioPin`` names)."""
 
@@ -84,7 +89,12 @@ STORAGE_CHUNK_SIZE = 512
 MAX_PATH_LENGTH = 255
 """Maximum storage path length accepted by the firmware."""
 
-_STORAGE_ROOTS = ("/int", "/ext", "/any")
+#: ``/mnt`` is a mounted disk image; only Momentum and RogueMaster have it (``storage.h``), which
+#: :meth:`FlipperDevice._check_mount` enforces.
+_MOUNT_ROOT = "/mnt"
+_STORAGE_ROOTS = ("/int", "/ext", "/any", _MOUNT_ROOT)
+#: Path fields of the ``storage_*`` requests.
+_STORAGE_PATH_FIELDS = ("path", "old_path", "new_path", "tar_path", "out_path")
 _GPIO_MODES = {"input": gpio_pb2.INPUT, "output": gpio_pb2.OUTPUT}
 _GPIO_PULLS = {"no": gpio_pb2.NO, "none": gpio_pb2.NO, "up": gpio_pb2.UP, "down": gpio_pb2.DOWN}
 _REBOOT_MODES = {
@@ -99,28 +109,57 @@ _LONG_PRESS_MS = 300
 _REPEAT_MS = 150
 _LONG_TIMEOUT = 120.0  # tar extract & co. can keep the RPC worker busy for a long time
 _LOADER_INFO_RE = re.compile(r'Application\s+"(?P<name>.*)"\s+is running')
-#: Apps that start emulating as soon as they get a file (app_load_file in RPC mode, or a file
-#: path as app_start argument): nfc/lfrfid/ibutton *_scene_rpc.c, official and Momentum.
-EMULATE_ON_LOAD_APPS = ("NFC", "125 kHz RFID", "iButton")
 #: How long app_start(args="RPC") waits for the app's "started" broadcast before returning.
 _APP_STARTED_TIMEOUT = 3.0
+#: How long app_exit waits until the app has really closed (Infrared: about 0.3 s).
+_APP_CLOSE_TIMEOUT = 3.0
 #: ``Uptime: 1h2m3s`` (official) / ``Uptime: 1d 2h 3m 4s`` style outputs.
 _UPTIME_RE = re.compile(
     r"Uptime:\s*(?:(?P<d>\d+)\s*d\s*)?(?:(?P<h>\d+)\s*h\s*)?(?:(?P<m>\d+)\s*m\s*)?(?P<s>\d+)\s*s"
 )
-#: Default and maximum repeat count of :meth:`FlipperDevice.subghz_tx_file`.
+#: Where JS Runner is a .fap that the loader knows only by its path (it is built in on official).
+_JS_RUNNER_PATHS = {
+    Fork.MOMENTUM: "/ext/apps/assets/js_app.fap",
+    Fork.UNLEASHED: "/ext/apps/assets/js_app.fap",
+    Fork.ROGUEMASTER: "/ext/apps/Main/js_app.fap",
+}
+#: Shortest press of :meth:`FlipperDevice.app_button_click` where the firmware has no one-shot request.
+_MIN_CLICK_S = 0.1
+#: First protobuf version with ``app_button_press_release_request``.
+_PRESS_RELEASE_PROTOBUF = (0, 25)
+#: Firmware releases whose Sub-GHz RPC scene was checked, see :meth:`FlipperDevice.subghz_rpc_tx_crashes`.
+_MOMENTUM_RPC_TX_OK_RE = re.compile(r"mntm-0(0[1-9]|1[0-2])")
+_UNLEASHED_RPC_TX_CRASH_RE = re.compile(r"unlshd-08[5-9]")
+#: Default repeat count of :meth:`FlipperDevice.subghz_tx_file` for key files and for RAW
+#: recordings (which are replayed as a whole), and the maximum for both.
 SUBGHZ_TX_DEFAULT_REPEAT = 10
+SUBGHZ_TX_DEFAULT_RAW_REPEAT = 1
 SUBGHZ_TX_MAX_REPEAT = 100
-_SUBGHZ_TX_OK_RE = re.compile(r"Listening at (?P<path>\S+?)\.? Frequency=(?P<freq>\d+), Protocol=(?P<proto>\S+)")
-_SUBGHZ_TX_ERROR_RE = re.compile(r"tx_from_file: .*(Error|Missing|not supported|incorrect)|restricted")
+#: Longest transmission :meth:`FlipperDevice.subghz_tx_file` starts, in seconds of air time.
+SUBGHZ_TX_MAX_AIR_TIME_S = 120.0
+#: Protocols with a fixed code whose encoder may still write another key into the file, because the
+#: "custom button" global picks another button of the remote: the file is restored. Checked in
+#: ``lib/subghz/protocols`` of the four forks. Every other protocol that rewrites its file advances
+#: a rolling counter there, and restoring it would make the next transmission repeat a used code.
+_SUBGHZ_FIXED_CODES = frozenset(
+    {"Princeton", "GangQi", "Hollarm", "Roger", "Dooya", "Nord ICE", "Holtek_HT6P20B"}
+)
+_SUBGHZ_TX_OK_RE = re.compile(r"Listening at (?P<path>.+?)\.? Frequency=(?P<freq>\d+), Protocol=(?P<proto>.+)")
+_SUBGHZ_TX_ERROR_RE = re.compile(
+    r"tx_from_file: .*(Error|Missing|not supported|incorrect)|Transmission on this frequency is restricted"
+)
 #: ``subghz rx`` prints the radio it really uses: the firmware falls back to the internal CC1101
 #: (device 0) when device 1 is asked for but no external module answers.
 _SUBGHZ_RX_DEVICE_RE = re.compile(r"Listening at frequency: \d+ device: (?P<device>\d)")
 #: A path no storage can open (not under /int, /ext or /any). ``tx_from_file`` on it fails before
 #: touching the radio but still runs its cleanup, which clears the "custom button" state.
 _SUBGHZ_RESET_PATH = "/mcp-reset/none.sub"
-#: Key files are tiny; larger files are RAW recordings, which the firmware does not rewrite.
-_SUBGHZ_GUARD_MAX_BYTES = 16 * 1024
+#: Space-free copy for firmware whose ``tx_from_file`` cannot take a quoted path (Momentum).
+_SUBGHZ_COPY_PATH = "/ext/.mcp-tx.sub"
+#: Key files are tiny; larger files are RAW recordings, whose air time is remembered.
+_SUBGHZ_CACHE_MIN_BYTES = 16 * 1024
+#: Larger recordings are not read to work out their air time.
+_SUBGHZ_MAX_FILE_BYTES = 4 * 1024 * 1024
 SUBGHZ_RADIOS = {0: "internal", 1: "external"}
 #: :meth:`FlipperDevice.running_app` over Bluetooth when an app runs whose name RPC cannot tell.
 UNKNOWN_APP = "(unknown app)"
@@ -145,8 +184,8 @@ def _check_path(path: str, what: str = "path") -> str:
     """Validate and normalise a Flipper storage path.
 
     Rules: a non-empty ASCII-printable string of at most 255 characters that is ``/`` or starts
-    with ``/int``, ``/ext`` or ``/any`` (followed by ``/`` or the end). An empty path must never
-    reach the device (it hard-faults on some requests). A trailing ``/`` is removed.
+    with ``/int``, ``/ext``, ``/any`` or ``/mnt`` (followed by ``/`` or the end). An empty path must
+    never reach the device (it hard-faults on some requests). A trailing ``/`` is removed.
 
     Raises:
         ValueError: the path is invalid.
@@ -162,7 +201,7 @@ def _check_path(path: str, what: str = "path") -> str:
     if not all(0x20 <= ord(c) <= 0x7E for c in path):
         raise ValueError(f"{what} {path!r} must contain only printable ASCII characters")
     if path != "/" and not any(path == root or path.startswith(root + "/") for root in _STORAGE_ROOTS):
-        raise ValueError(f"{what} {path!r} must be '/' or start with /int, /ext or /any")
+        raise ValueError(f"{what} {path!r} must be '/' or start with /int, /ext or /any (/mnt on Momentum/RogueMaster)")
     if "//" in path:
         raise ValueError(f"{what} {path!r} must not contain empty components ('//')")
     return path
@@ -206,6 +245,30 @@ def _file_entry(f: storage_pb2.File, *, include_md5: bool = False) -> dict[str, 
     return entry
 
 
+def _subghz_fields(data: bytes) -> dict[str, str]:
+    """First value of each ``Key: value`` line of a ``.sub`` file."""
+    fields: dict[str, str] = {}
+    for line in data.decode("utf-8", errors="replace").split("\n"):
+        key, sep, value = line.partition(":")
+        if sep:
+            fields.setdefault(key.strip(), value.strip())
+    return fields
+
+
+def _subghz_air_time_s(data: bytes, protocol: str | None) -> float | None:
+    """Seconds one pass of a recording takes to send; ``None`` for a key (well under a second)."""
+    if protocol == "RAW":  # subghz_file_encoder_worker.c: microseconds, negative = carrier off
+        total = 0
+        for line in re.findall(rb"^RAW_Data:([^\n]*)", data, re.MULTILINE):
+            total += sum(map(int, re.findall(rb"\d+", line)))
+        return total / 1e6
+    if protocol == "BinRAW":  # bin_raw.c: Bit_RAW bits of TE microseconds per block
+        te = re.search(rb"^TE:\s*(\d+)", data, re.MULTILINE)
+        bits = sum(int(n) for n in re.findall(rb"^Bit_RAW:\s*(\d+)", data, re.MULTILINE))
+        return bits * int(te.group(1)) / 1e6 if te else None
+    return None
+
+
 class FlipperDevice:
     """High-level, thread-safe control of a Flipper Zero.
 
@@ -220,12 +283,14 @@ class FlipperDevice:
     Attributes:
         transport: the underlying :class:`FlipperTransport`.
         locked: last known desktop lock state (``None`` until known); updated by
-            :meth:`is_locked`, :meth:`unlock` and ``desktop_status`` broadcasts.
+            :meth:`is_locked`, :meth:`unlock` and ``desktop_status`` broadcasts. On Momentum and
+            RogueMaster a lock without a PIN is only known from the broadcast (:meth:`lock_state`).
         app_state: state of an app started in RPC mode in the *current* RPC session:
             ``"started"``/``"closed"`` (from :meth:`app_start` with ``args="RPC"``,
             :meth:`app_exit` and ``AppStateResponse`` broadcasts) or ``None``. Reset when a new
             RPC session starts, because the firmware closes RPC-mode apps with their session.
-        rpc_app_name: name passed to :meth:`app_start` for the active RPC-mode app, or ``None``.
+        rpc_app_name: the active RPC-mode app, or ``None``: for a stock app its display name, however
+            :meth:`app_start` was given it (:func:`~flipper_zero_mcp.firmware.canonical_app`).
         rpc_app_file: file the active RPC-mode app loaded with :meth:`app_load_file`, or ``None``.
         app_seen: last observed running app (``None`` = none was running), from
             :meth:`app_start`, :meth:`app_is_locked` and :meth:`running_app`; the name is
@@ -248,6 +313,8 @@ class FlipperDevice:
         self.transport = transport
         self.stream_screen = stream_screen
         self.locked: bool | None = None
+        self._lock_broadcast: bool | None = None  # the last desktop_status
+        self._lock_confirmed = False  # the firmware answered "locked" since then
         self.app_state: str | None = None
         self.rpc_app_name: str | None = None
         self.rpc_app_file: str | None = None
@@ -258,6 +325,11 @@ class FlipperDevice:
         self.last_input_at: float | None = None
         self.work_guard: Callable[[str], None] | None = None
         self._fork: str | None = None
+        self._fixed_info: dict[str, str] | None = None
+        self._firmware_version = ""
+        self._protobuf: tuple[int, int] | None = None
+        #: Air time of the last large recording: (path, size, timestamp) -> (fields, seconds).
+        self._subghz_cache: tuple[tuple[str, int, int], tuple[dict[str, str], float | None]] | None = None
         #: Last frame a tool showed to the agent (baseline of wait_for_screen_change).
         self.last_shown_frame: ScreenFrame | None = None
         #: Input events sent so far (lets callers tell whether a frame they saw is still current).
@@ -265,6 +337,11 @@ class FlipperDevice:
         #: ``inputs_sent`` when a caller last saw a screen without a saved key's "Send" softkey
         #: (the server's arrow-key check; arrow presses keep it valid), else ``None``.
         self.no_arrow_send_at: int | None = None
+        #: Keys whose PRESS was sent and whose RELEASE was not. The firmware releases them only when the
+        #: RPC session ends, so a key left here stays down (OK on a "Send" screen keeps transmitting).
+        self.held_keys: set[str] = set()
+        #: ``time.monotonic()`` of the last BACK press: an app seen before it may be closed now.
+        self.last_back_at = 0.0
         self._app_started = threading.Event()
 
         self._frame_cond = threading.Condition()
@@ -366,16 +443,24 @@ class FlipperDevice:
         parts: list[flipper_pb2.Main] | None = None,
         on_sent: Callable[[int], None] | None = None,
         on_reply: Callable[[flipper_pb2.Main], None] | None = None,
+        cancellable: bool = False,
     ) -> list[flipper_pb2.Main]:
-        """Send one request; re-raise :class:`RpcError` with ``what`` as context."""
+        """Send one request; re-raise :class:`RpcError` with ``what`` as context.
+
+        ``cancellable``: a cancelled call may stop waiting for the reply (only for requests that
+        change nothing on the Flipper).
+        """
         kind = main.WhichOneof("content")
         if kind is not None and kind.startswith("storage_"):
             self._guard_work(what)
+            self._check_mount(getattr(main, kind))
         extra: dict[str, Any] = {}
         if on_sent is not None:
             extra["on_sent"] = on_sent
         if on_reply is not None:
             extra["on_reply"] = on_reply
+        if cancellable:
+            extra["cancellable"] = True
         try:
             return self.transport.request(main, timeout=timeout, parts=parts, **extra)
         except RpcError as exc:
@@ -384,6 +469,16 @@ class FlipperDevice:
             if exc.message:
                 raise
             raise RpcError(exc.status, what, reply=exc.reply) from exc
+
+    def _check_mount(self, request: Any) -> None:
+        """Refuse a storage request under ``/mnt`` on firmware without that root."""
+        for field in _STORAGE_PATH_FIELDS:
+            path = getattr(request, field, "")
+            if path == _MOUNT_ROOT or path.startswith(_MOUNT_ROOT + "/"):
+                if self.fork() not in (Fork.MOMENTUM, Fork.ROGUEMASTER):
+                    raise ValueError(
+                        f"{path!r}: /mnt (a mounted disk image) exists only on Momentum and RogueMaster firmware"
+                    )
 
     def _rpc_one(self, main: flipper_pb2.Main, what: str, field: str, **kw: Any) -> Any:
         """Send one request and return reply sub-message ``field`` of the first part that has it."""
@@ -448,6 +543,7 @@ class FlipperDevice:
         # A new session never has an RPC-mode app attached: apps started with args="RPC" are
         # bound to the session that started them and exit when it closes (rpc_app.c).
         self._forget_rpc_app()
+        self.held_keys.clear()  # the firmware released them with the old session (rpc_system_gui_free)
         with self._frame_cond:
             self._streaming = False
         self.rpc_silent = False
@@ -493,7 +589,8 @@ class FlipperDevice:
                     self.crash_seen = {"seen_at": seen_at, **crash}
                     logger.warning("the Flipper shows its crash screen (%s)", crash.get("reason_text") or "reason unknown")
         elif kind == "desktop_status":
-            self.locked = bool(msg.desktop_status.locked)
+            self.locked = self._lock_broadcast = bool(msg.desktop_status.locked)
+            self._lock_confirmed = False
             logger.debug("desktop status: locked=%s", self.locked)
         elif kind == "app_state_response":
             state = msg.app_state_response.state
@@ -679,7 +776,32 @@ class FlipperDevice:
         req = gui_pb2.SendInputEventRequest(key=_key_code(key), type=_type_code(type_))
         self.inputs_sent += 1
         self.last_input_at = time.monotonic()
-        self._rpc(_main("gui_send_input_event_request", req), f"input {key} {type_}")
+        if key == "back":
+            self.last_back_at = self.last_input_at
+        try:
+            self._rpc(_main("gui_send_input_event_request", req), f"input {key} {type_}")
+        finally:
+            # Also after an error: the event may have arrived although its reply did not. Not before
+            # the request, which may start the RPC session and thereby clear the set.
+            if type_ == "press":
+                self.held_keys.add(key)
+        if type_ == "release":
+            self.held_keys.discard(key)
+
+    def release_keys(self, keys: Iterable[str]) -> list[str]:
+        """Release those of ``keys`` that are still held; return the released ones.
+
+        For cleaning up after an error or a cancellation: a link error is logged, not raised.
+        """
+        released: list[str] = []
+        for key in [k for k in keys if k in self.held_keys]:
+            try:
+                self.send_input(key, "release")
+            except FlipperError as exc:
+                logger.warning("could not release %s: %s", key, exc)
+            else:
+                released.append(key)
+        return released
 
     def press(self, key: str, kind: str = "short", *, hold_ms: int = 0) -> None:
         """Press a button like a human would.
@@ -691,10 +813,13 @@ class FlipperDevice:
         _key_code(key)
         kind = kind.strip().lower() if isinstance(kind, str) else ""
         if kind in ("short", "long"):
-            sequence = ["press", kind, "release"]
             with self.transport.lock:
-                for type_ in sequence:
-                    self.send_input(key, type_)
+                try:
+                    for type_ in ("press", kind, "release"):
+                        self.send_input(key, type_)
+                except BaseException:
+                    self.release_keys([key])  # never leave a key stuck down
+                    raise
         elif kind in ("press", "release"):
             self.send_input(key, kind)
         elif kind == "hold":
@@ -705,31 +830,37 @@ class FlipperDevice:
             raise ValueError(f"unknown press kind {kind!r}; expected short, long, hold, press or release")
 
     def _hold(self, key: str, hold_ms: int) -> None:
-        """Hold ``key``; on cancellation the key is released before :class:`FlipperCancelled`."""
+        """Hold ``key``; on cancellation or an error the key is released before the exception leaves."""
         with self.transport.lock:
             self.check_cancelled()
-            start = time.monotonic()
-            self.send_input(key, "press")
+            try:
+                self._hold_locked(key, hold_ms)
+            except BaseException:
+                self.release_keys([key])  # never leave a key stuck down
+                raise
 
-            def wait(ms: int) -> None:
-                if self._sleep_until(start + ms / 1000):
-                    self.send_input(key, "release")  # never leave a key stuck down
-                    raise FlipperCancelled(f"hold of {key} cancelled; key released")
+    def _hold_locked(self, key: str, hold_ms: int) -> None:
+        start = time.monotonic()
+        self.send_input(key, "press")
 
-            if hold_ms < _LONG_PRESS_MS:
-                wait(hold_ms)
-                self.send_input(key, "short")
-                self.send_input(key, "release")
-                return
-            wait(_LONG_PRESS_MS)
-            self.send_input(key, "long")
-            next_ms = _LONG_PRESS_MS + _REPEAT_MS
-            while next_ms <= hold_ms:
-                wait(next_ms)
-                self.send_input(key, "repeat")
-                next_ms += _REPEAT_MS
+        def wait(ms: int) -> None:
+            if self._sleep_until(start + ms / 1000):
+                raise FlipperCancelled(f"hold of {key} cancelled; key released")
+
+        if hold_ms < _LONG_PRESS_MS:
             wait(hold_ms)
+            self.send_input(key, "short")
             self.send_input(key, "release")
+            return
+        wait(_LONG_PRESS_MS)
+        self.send_input(key, "long")
+        next_ms = _LONG_PRESS_MS + _REPEAT_MS
+        while next_ms <= hold_ms:
+            wait(next_ms)
+            self.send_input(key, "repeat")
+            next_ms += _REPEAT_MS
+        wait(hold_ms)
+        self.send_input(key, "release")
 
     @staticmethod
     def _parse_step(step: tuple[str, str]) -> tuple[str, str, int]:
@@ -767,6 +898,28 @@ class FlipperDevice:
                 if delay > 0 and i < len(parsed) - 1:
                     self.sleep(delay)
 
+    def send_ascii(self, value: int) -> None:
+        """Hand one character to the current view (``gui_send_ascii_event_request``).
+
+        Momentum and RogueMaster only. Other firmware does not know the request, answers with a
+        decode error and ends the RPC session (over Bluetooth it drops the link), so it is refused
+        here and must never be tried out. The Flipper confirms the event even when no view uses it.
+        A view that ignores CR, BS or ESC gets OK or BACK pressed instead (view_dispatcher.c).
+
+        Raises:
+            FlipperError: the firmware has no ASCII events.
+            ValueError: ``value`` is not in 0-255.
+        """
+        if not 0 <= value <= 0xFF:
+            raise ValueError(f"not an 8-bit character code: {value!r}")
+        if not self.fork().has_ascii_events:
+            raise FlipperError(f"{self.firmware_fork() or 'this'} firmware has no ASCII events")
+        self.inputs_sent += 1
+        self.last_input_at = time.monotonic()
+        self._rpc(
+            _main("gui_send_ascii_event_request", gui_pb2.SendAsciiEventRequest(value=value)), f"character {value:#04x}"
+        )
+
     def type_text(
         self,
         text: str,
@@ -775,6 +928,9 @@ class FlipperDevice:
         max_length: int | None = None,
         delay: float = 0.03,
         layout: keyboard.KeyboardLayout | None = None,
+        start: tuple[int, int] | None = None,
+        existing: int = 0,
+        save: bool = True,
     ) -> keyboard.KeyboardLayout:
         """Type ``text`` on the firmware's on-screen keyboard (``TextInput``) and press save.
 
@@ -784,21 +940,67 @@ class FlipperDevice:
         size minus one): the firmware silently drops characters beyond it, so longer text is
         refused instead of being saved truncated.
 
+        On Momentum and RogueMaster the characters are sent as ASCII events
+        (:func:`keyboard.plan_ascii_entry`): one request each, wherever the cursor is, and the
+        symbols of their second keyboard page work too. Everything else, including an explicit
+        ``layout``, walks the cursor with button presses.
+
         ``layout`` is the firmware's keyboard; ``None`` picks it from the firmware fork
-        (:meth:`keyboard_layout`). Returns the layout used.
+        (:meth:`keyboard_layout`). Pass one for an app that brings its own keyboard, which ignores
+        ASCII events. Returns the layout used.
+
+        ``start`` is the selected key when it is known from the screen (default: where the firmware
+        puts it), ``existing`` the number of characters in the field now. With ``save=False`` the last
+        press is left out: the save key is selected, and :meth:`press_save_key` finishes.
 
         Raises:
             ValueError: ``text`` has characters the Flipper keyboard cannot type, or is longer
                 than ``max_length``.
         """
+        if layout is None and self.fork().has_ascii_events:
+            layout = self.keyboard_layout()
+            values = keyboard.plan_ascii_entry(
+                text, clear_existing=clear_existing, max_length=max_length, layout=layout
+            )
+            if not save:
+                values.pop()
+            logger.debug("typing %r with %d ASCII events", text, len(values))
+            with self.transport.lock:
+                for i, value in enumerate(values):
+                    self.check_cancelled()
+                    self.send_ascii(value)
+                    if delay > 0 and i < len(values) - 1:
+                        self.sleep(delay)
+            return layout
         layout = layout or self.keyboard_layout()
-        start = layout.enter_position if clear_existing > 0 else keyboard.DEFAULT_START
+        if start is None:
+            start = layout.enter_position if clear_existing > 0 else keyboard.DEFAULT_START
         plan = keyboard.plan_text_entry(
-            text, start=start, clear_existing=clear_existing, max_length=max_length, layout=layout
+            text, start=start, clear_existing=clear_existing, max_length=max_length, layout=layout, existing=existing
         )
+        if not save:
+            plan.pop()
         logger.debug("typing %r with %d presses (%s keyboard)", text, len(plan), layout.name)
         self.press_sequence(plan, delay=delay)
         return layout
+
+    def delete_characters(self, count: int, *, ascii_event: bool, delay: float = 0.03) -> None:
+        """Delete before the text cursor of an open keyboard; harmless when the field is empty."""
+        with self.transport.lock:
+            for _ in range(count):
+                self.check_cancelled()
+                if ascii_event:
+                    self.send_ascii(0x08)
+                else:
+                    self.press("back", "long")
+                self.sleep(delay)
+
+    def press_save_key(self, *, ascii_event: bool) -> None:
+        """Finish :meth:`type_text` with ``save=False`` (``ascii_event``: it typed with ASCII events)."""
+        if ascii_event:
+            self.send_ascii(0x0D)
+        else:
+            self.press("ok")
 
     def type_hex(self, data: bytes, *, save: bool = True, delay: float = 0.03) -> None:
         """Type ``data`` on the firmware's hex keypad (``ByteInput``) from byte 0 and select save.
@@ -816,22 +1018,35 @@ class FlipperDevice:
         Empty when the firmware does not report one.
         """
         if self._fork is None:
-            self._fork = self.device_info().get("firmware_origin_fork", "")
+            info = self.fixed_info()
+            self._firmware_version = info.get("firmware_version", "")
+            self._fork = info.get("firmware_origin_fork", "")
         return self._fork
+
+    def fork(self) -> Fork:
+        """The firmware family (see :func:`~flipper_zero_mcp.firmware.fork_of`)."""
+        return fork_of(self.firmware_fork())
 
     def keyboard_layout(self) -> keyboard.KeyboardLayout:
         """On-screen keyboard layout of the connected firmware (see :func:`keyboard.layout_for_fork`)."""
         return keyboard.layout_for_fork(self.firmware_fork())
 
     def subghz_rpc_tx_crashes(self) -> bool:
-        """``True`` if ending a Sub-GHz RPC transmission crashes this firmware.
+        """``True`` if ending a Sub-GHz RPC transmission may crash this firmware.
 
         Momentum and RogueMaster confirm the button release in their Sub-GHz RPC scene and then
         confirm again from the Tick handler once TX completes, with no command pending, which
         fails ``furi_check(rpc_app->last_command_id != 0)`` in rpc_app.c ("furi_check failed",
-        reboot). Unleashed removed that second confirm; official firmware never had it.
+        reboot). Official firmware never had the second confirm. The Momentum releases up to
+        mntm-012 do not have it either, but its dev builds do; Unleashed had it in unlshd-085 to
+        unlshd-089. Unknown forks and every Momentum version that was not checked count as crashing.
         """
-        return self.keyboard_layout() is keyboard.MOMENTUM
+        fork = self.fork()
+        if fork is Fork.MOMENTUM:
+            return _MOMENTUM_RPC_TX_OK_RE.fullmatch(self._firmware_version) is None
+        if fork is Fork.UNLEASHED:
+            return _UNLEASHED_RPC_TX_CRASH_RE.match(self._firmware_version) is not None
+        return fork is not Fork.OFFICIAL
 
     # ------------------------------------------------------------------ system
 
@@ -849,6 +1064,15 @@ class FlipperDevice:
             if part.WhichOneof("content") == "system_device_info_response":
                 info[part.system_device_info_response.key] = part.system_device_info_response.value
         return info
+
+    def fixed_info(self) -> dict[str, str]:
+        """:meth:`device_info`, read once per connection: about 45 messages, which take seconds over Bluetooth.
+
+        For the name and the firmware, which change only with a restart.
+        """
+        if self._fixed_info is None:
+            self._fixed_info = self.device_info()
+        return self._fixed_info
 
     def property_get(self, key: str) -> dict[str, str]:
         """Read properties: ``devinfo``, ``pwrinfo``, ``pwrdebug`` or a prefix such as ``pwrinfo.charge``.
@@ -993,7 +1217,9 @@ class FlipperDevice:
         req = storage_pb2.ListRequest(path=path, include_md5=include_md5, filter_max_size=filter_max_size)
         entries: list[dict[str, Any]] = []
         timeout = _LONG_TIMEOUT if include_md5 else None
-        for part in self._rpc(_main("storage_list_request", req), f"storage list {path}", timeout=timeout):
+        for part in self._rpc(
+            _main("storage_list_request", req), f"storage list {path}", timeout=timeout, cancellable=True
+        ):
             if part.WhichOneof("content") == "storage_list_response":
                 entries.extend(_file_entry(f, include_md5=include_md5) for f in part.storage_list_response.file)
         return entries
@@ -1010,42 +1236,66 @@ class FlipperDevice:
         except RpcError as exc:
             if exc.status == flipper_pb2.ERROR_STORAGE_NOT_EXIST:
                 return None
+            if exc.status == flipper_pb2.ERROR_STORAGE_INVALID_NAME and path in ("/", *_STORAGE_ROOTS):
+                return {"name": path, "type": "dir", "size": 0}  # the firmware has no stat for a mounted root
             raise
         entry = _file_entry(reply.file)
         entry["name"] = path.rsplit("/", 1)[-1] or "/"
         return entry
 
-    def storage_read(self, path: str, *, max_bytes: int | None = None, progress: Progress | None = None) -> bytes:
-        """Read a file (512-byte parts). With ``max_bytes`` the result is truncated to that size.
+    #: Whether the last :meth:`storage_read` was cut on the Flipper (``None`` = nothing read yet).
+    ranged_reads: bool | None = None
 
-        The firmware always streams the whole file, so huge files still take their time.
-        ``progress(received, total)`` is called per received part (``total`` comes from a
-        ``storage_stat`` sent first, only when ``progress`` is given).
+    def storage_read(
+        self, path: str, *, max_bytes: int | None = None, offset: int = 0, progress: Progress | None = None
+    ) -> bytes:
+        """Read a file (512-byte parts), or ``max_bytes`` of it from ``offset`` on.
+
+        An ``offset`` at or past the end gives ``b""``. Unleashed and RogueMaster send only the
+        wanted range. Official firmware and Momentum ignore the range and always stream the whole
+        file, which is then cut here, so a huge file still takes its time; the reply tells which it
+        was (:attr:`ranged_reads`).
+
+        ``progress(received, total)`` is called per received part, in bytes on the link (``total``
+        comes from a ``storage_stat`` sent first, only when ``progress`` is given).
         """
         path = _check_path(path)
         if max_bytes is not None and max_bytes < 0:
             raise ValueError("max_bytes must be >= 0")
-        on_reply = None
+        if not 0 <= offset <= 0xFFFFFFFF:
+            raise ValueError("offset must be between 0 and 4294967295")
+        file_size = 0
         if progress is not None:
             st = self.storage_stat(path)
-            total = int(st["size"]) if st is not None and st.get("type") == "file" else 0
-            received = 0
+            file_size = int(st["size"]) if st is not None and st.get("type") == "file" else 0
+        received = 0
 
-            def on_reply(part: flipper_pb2.Main) -> None:
-                nonlocal received
-                if part.WhichOneof("content") == "storage_read_response":
-                    received += len(part.storage_read_response.file.data)
-                    progress(received, max(total, received))
+        def on_reply(part: flipper_pb2.Main) -> None:
+            nonlocal received
+            if progress is None or part.WhichOneof("content") != "storage_read_response":
+                return
+            received += len(part.storage_read_response.file.data)
+            total = file_size
+            if part.storage_read_response.ranged:
+                total = max(file_size - offset, 0)
+                if max_bytes is not None:
+                    total = min(total, max_bytes)
+            progress(received, max(total, received))
 
-        buf = bytearray()
+        # size 0 means "to the end", so ask for one byte when none is wanted (the errors for a
+        # missing file or a folder stay the same).
+        size = 0 if max_bytes is None else min(max(max_bytes, 1), 0xFFFFFFFF)
         reply = self._rpc(
-            _main("storage_read_request", storage_pb2.ReadRequest(path=path)), f"storage read {path}", on_reply=on_reply
+            _main("storage_read_request", storage_pb2.ReadRequest(path=path, offset=offset, size=size)),
+            f"storage read {path}",
+            on_reply=None if progress is None else on_reply,
+            cancellable=True,
         )
-        for part in reply:
-            if part.WhichOneof("content") == "storage_read_response":
-                if max_bytes is None or len(buf) < max_bytes:
-                    buf += part.storage_read_response.file.data
-        data = bytes(buf)
+        parts = [p.storage_read_response for p in reply if p.WhichOneof("content") == "storage_read_response"]
+        self.ranged_reads = any(p.ranged for p in parts)
+        data = b"".join(p.file.data for p in parts)
+        if not self.ranged_reads:
+            data = data[offset:]
         return data if max_bytes is None else data[:max_bytes]
 
     def storage_write(self, path: str, data: bytes, *, progress: Progress | None = None) -> None:
@@ -1128,7 +1378,8 @@ class FlipperDevice:
                     "would replace it",
                 )
         req = storage_pb2.RenameRequest(old_path=old, new_path=new)
-        self._rpc(_main("storage_rename_request", req), f"storage rename {old} -> {new}")
+        # Official firmware and Unleashed copy the file and delete the source before they answer.
+        self._rpc(_main("storage_rename_request", req), f"storage rename {old} -> {new}", timeout=_LONG_TIMEOUT)
 
     def storage_md5(self, path: str) -> str:
         """Lower-case hex MD5 of a file."""
@@ -1138,6 +1389,7 @@ class FlipperDevice:
             f"storage md5 {path}",
             "storage_md5sum_response",
             timeout=_LONG_TIMEOUT,
+            cancellable=True,
         )
         return str(reply.md5sum)
 
@@ -1165,7 +1417,11 @@ class FlipperDevice:
     # ------------------------------------------------------------------ apps
 
     def app_start(self, name: str, args: str = "", *, timeout: float | None = None) -> None:
-        """Start an app by exact (case-sensitive) name or ``.fap`` path; ``args="RPC"`` for RPC mode.
+        """Start an app by name or ``.fap`` path; ``args="RPC"`` for RPC mode.
+
+        The loader takes the exact display name ("NFC", "125 kHz RFID"), a ``.fap`` path, or the
+        appid of a built-in app. A stock app may be given by its appid or in another case too
+        ("nfc", "sub-ghz"): its display name is sent.
 
         ``timeout`` is the wait for the loader's reply (default: the transport default, 5 s). A
         ``.fap`` unpacks its assets to the SD card on its first run, which takes longer.
@@ -1176,9 +1432,11 @@ class FlipperDevice:
         name = _check_text(name, "app name")
         if "\x00" in args:
             raise ValueError("app args must not contain NUL characters")
-        req = application_pb2.StartRequest(name=name, args=args)
+        req = application_pb2.StartRequest(name=self._loader_name(name), args=args)
+        self.no_arrow_send_at = None  # a file argument can open a saved key's "Send" screen
         self._app_started.clear()
         self._rpc(_main("app_start_request", req), f"app start {name!r}", timeout=timeout)
+        name = canonical_app(name)  # so that every later check knows the app, also from its .fap path
         self._note_app(name, rpc=args == "RPC")
         if args == "RPC":
             self.app_state = "started"
@@ -1189,6 +1447,19 @@ class FlipperDevice:
             # AppStateResponse(APP_STARTED) broadcast (rpc_system_app_send_started).
             if not self._app_started.wait(_APP_STARTED_TIMEOUT):
                 logger.warning("no APP_STARTED broadcast from %r within %.1f s", name, _APP_STARTED_TIMEOUT)
+
+    def _loader_name(self, name: str) -> str:
+        """The name to send for ``name``: what the connected firmware's loader finds.
+
+        It compares case-sensitively (loader.c), and most stock apps are external: known by their
+        display name or path, not by their appid.
+        """
+        if "/" in name or name.strip().lower().endswith(".fap"):
+            return name
+        display = canonical_app(name)
+        if display == "JS Runner":
+            return _JS_RUNNER_PATHS.get(self.fork(), display)
+        return display
 
     def heap_info(self) -> dict[str, int]:
         """Heap figures from CLI ``free`` (``free``, ``total``, ``minimum``, ``max_block`` in bytes)."""
@@ -1208,8 +1479,12 @@ class FlipperDevice:
         return info
 
     def uptime_s(self) -> int | None:
-        """Seconds since boot from CLI ``uptime`` (``None`` if the output is not understood)."""
-        match = _UPTIME_RE.search(self.cli("uptime"))
+        """Seconds since boot from CLI ``uptime`` (``None`` if the output is not understood).
+
+        Momentum and RogueMaster refuse ``uptime`` while an app runs; ``top 0`` prints one snapshot
+        with the uptime in its first line and works meanwhile on every fork.
+        """
+        match = _UPTIME_RE.search(self.cli("uptime")) or _UPTIME_RE.search(self.cli("top 0"))
         if not match:
             return None
         h, m, s = (int(match.group(g) or 0) for g in ("h", "m", "s"))
@@ -1232,10 +1507,18 @@ class FlipperDevice:
         return locked
 
     def app_exit(self) -> None:
-        """Exit the running RPC-mode app (status 21 if no RPC-controlled app runs)."""
+        """Exit the running RPC-mode app (status 21 if no RPC-controlled app runs).
+
+        The Flipper answers before the app has closed; the next :meth:`app_start` would fail with status 17.
+        So this returns once the loader is free, after :data:`_APP_CLOSE_TIMEOUT` at the latest.
+        """
+        self.no_arrow_send_at = None
         self._rpc(_main("app_exit_request"), "app exit")
         self._forget_rpc_app()
         self._note_app(None)
+        deadline = time.monotonic() + _APP_CLOSE_TIMEOUT
+        while self.app_is_locked() and time.monotonic() < deadline:
+            self.sleep(0.05)
 
     def app_load_file(self, path: str) -> None:
         """Ask the running RPC-mode app to load ``path``.
@@ -1252,6 +1535,7 @@ class FlipperDevice:
                 "further file (the request would time out and the first remote would stay loaded). Call "
                 "app_exit, then app_start('Infrared', 'RPC') again, then app_load_file"
             )
+        self.no_arrow_send_at = None
         self._rpc(_main("app_load_file_request", application_pb2.AppLoadFileRequest(path=path)), f"app load {path}")
         self.rpc_app_file = path
 
@@ -1271,11 +1555,61 @@ class FlipperDevice:
         """Press and release an app button in one request (protobuf 0.25, e.g. one IR signal).
 
         Same arguments and checks as :meth:`app_button_press`; no :meth:`app_button_release`
-        follows. Older firmware answers ``ERROR_NOT_IMPLEMENTED``.
+        follows. Only for firmware that has the request (:meth:`protobuf_version`): older firmware
+        cannot decode it, answers ``ERROR_DECODE`` and closes the RPC session (rpc.c), and over
+        Bluetooth the link too. Only the Infrared app handles it: see :meth:`app_button_click`.
+
+        Raises:
+            FlipperError: the app is Sub-GHz. Official firmware starts sending and never stops
+                (subghz_scene_rpc.c), Unleashed keeps sending until a release, Momentum and
+                RogueMaster never answer.
         """
         self._check_app_button(args, index)
+        if self.rpc_app_name == "Sub-GHz":
+            raise FlipperError(
+                "refused: the Sub-GHz app does not stop sending after a press-release request. Use "
+                "subghz_tx_file to transmit the file instead"
+            )
         req = application_pb2.AppButtonPressReleaseRequest(args=args, index=index)
         self._rpc(_main("app_button_press_release_request", req), f"app button press-release {args or index!r}")
+
+    def app_button_click(self, args: str = "", index: int = 0, *, hold_ms: int = 0) -> bool:
+        """Press an app button for ``hold_ms`` and release it again, also after an error or a cancel.
+
+        ``hold_ms=0`` sends one signal: with the one-shot request in the Infrared app when the
+        firmware has it (protobuf 0.25+), else as a press of 0.1 s.
+
+        Returns:
+            ``True`` if the one-shot request was used.
+
+        Raises:
+            ValueError: as :meth:`app_button_press`, or ``hold_ms`` is out of range.
+        """
+        if not 0 <= hold_ms <= MAX_APP_BUTTON_HOLD_MS:
+            raise ValueError(f"hold_ms must be 0..{MAX_APP_BUTTON_HOLD_MS}")
+        self._check_app_button(args, index)
+        with self.transport.lock:
+            # Another app would not confirm an event it does not know, and the call would time out.
+            if hold_ms == 0 and self.rpc_app_name == "Infrared":
+                if self._protobuf is None:
+                    self._protobuf = self.protobuf_version()
+                if self._protobuf >= _PRESS_RELEASE_PROTOBUF:
+                    self.app_button_press_release(args, index)
+                    return True
+            self.check_cancelled()
+            try:
+                self.app_button_press(args, index)
+            except FlipperDisconnected:
+                raise
+            except FlipperTimeout:  # it may be sending although its reply did not come
+                with contextlib.suppress(FlipperError):
+                    self.app_button_release()
+                raise
+            try:
+                self.sleep(max(hold_ms / 1000, _MIN_CLICK_S))
+            finally:
+                self.app_button_release()
+        return False
 
     def _check_app_button(self, args: str, index: int) -> None:
         if "\x00" in args:
@@ -1338,40 +1672,117 @@ class FlipperDevice:
 
     # ------------------------------------------------------------------ sub-ghz
 
+    def subghz_tx_info(self, path: str, *, repeat: int | None = None) -> dict[str, Any]:
+        """What :meth:`subghz_tx_file` would send, for the question to the user. Sends nothing.
+
+        ``repeat``: as for :meth:`subghz_tx_file`.
+
+        Returns ``{"path", "protocol", "frequency", "raw", "repeat", "air_time_s",
+        "total_air_time_s"}``. ``raw`` marks a recording that is replayed as a whole.
+        ``air_time_s`` is the time of one pass and ``total_air_time_s`` that of all repeats; both
+        are ``None`` for a key of a known protocol, which takes well under a second per repeat.
+
+        Raises:
+            ValueError: bad path or repeat, or a recording too large to work out its air time.
+            RpcError: the file does not exist or cannot be read.
+        """
+        path = _check_path(path)
+        fields, seconds, _ = self._subghz_read(path)
+        protocol = fields.get("Protocol")
+        repeat = self._subghz_repeat(repeat, protocol)
+        freq = fields.get("Frequency", "")
+        return {
+            "path": path,
+            "protocol": protocol,
+            "frequency": int(freq) if freq.isdigit() else None,
+            "raw": protocol == "RAW",
+            "repeat": repeat,
+            "air_time_s": None if seconds is None else round(seconds, 3),
+            "total_air_time_s": None if seconds is None else round(seconds * repeat, 3),
+        }
+
+    @staticmethod
+    def _subghz_repeat(repeat: int | None, protocol: str | None) -> int:
+        if repeat is None:
+            return SUBGHZ_TX_DEFAULT_RAW_REPEAT if protocol == "RAW" else SUBGHZ_TX_DEFAULT_REPEAT
+        if not 1 <= repeat <= SUBGHZ_TX_MAX_REPEAT:
+            raise ValueError(f"repeat must be 1..{SUBGHZ_TX_MAX_REPEAT}")
+        return repeat
+
+    def _subghz_read(self, path: str) -> tuple[dict[str, str], float | None, bytes | None]:
+        """``(fields, air time of one pass, content)`` of a ``.sub`` file.
+
+        The content is ``None`` for a large recording that was read before and has not changed (the
+        server asks for the air time first, then sends).
+        """
+        stat = self.storage_stat(path)
+        if stat is None or stat["type"] != "file":
+            raise RpcError(flipper_pb2.ERROR_STORAGE_NOT_EXIST, f"{path} is not a file on the Flipper")
+        size = int(stat["size"])
+        if size > _SUBGHZ_MAX_FILE_BYTES:
+            raise ValueError(
+                f"{path} has {size} bytes, too much to work out how long it transmits (at most "
+                f"{SUBGHZ_TX_MAX_AIR_TIME_S:g} s are allowed). Play it on the Flipper itself"
+            )
+        key = None
+        if size >= _SUBGHZ_CACHE_MIN_BYTES:
+            with contextlib.suppress(RpcError):  # older firmware has no timestamp request
+                key = (path, size, self.storage_timestamp(path))
+            if key is not None and self._subghz_cache is not None and self._subghz_cache[0] == key:
+                return (*self._subghz_cache[1], None)
+        data = self.storage_read(path)
+        fields = _subghz_fields(data)
+        seconds = _subghz_air_time_s(data, fields.get("Protocol"))
+        if key is not None and fields.get("Protocol") == "RAW":
+            self._subghz_cache = (key, (fields, seconds))
+        return fields, seconds, data
+
     def subghz_tx_file(
-        self, path: str, *, repeat: int = SUBGHZ_TX_DEFAULT_REPEAT, device: int | None = None, timeout: float = 60.0
+        self, path: str, *, repeat: int | None = None, device: int | None = None, timeout: float | None = None
     ) -> dict[str, Any]:
         """Transmit a saved ``.sub`` file with CLI ``subghz tx_from_file`` (blocks until sent).
 
-        ``repeat`` is the protocol repeat count for key files and the number of replays for RAW
-        files. ``device``: ``None`` = the external CC1101 when one is connected, else the
-        internal one; 0 = internal; 1 = external (the firmware silently falls back to the
-        internal radio when no module answers, which is reported).
+        ``repeat`` is the protocol repeat count for key files (default 10) and the number of
+        replays for RAW files (default 1). ``device``: ``None`` = the external CC1101 when one is
+        connected, else the internal one; 0 = internal; 1 = external (the firmware silently falls
+        back to the internal radio when no module answers, which is reported). ``timeout``
+        defaults to a time derived from the air time (:meth:`subghz_tx_info`).
 
-        Two firmware traps are handled (Momentum/Unleashed "custom button" feature,
+        ``tx_from_file`` deserializes straight from the file, and the encoder writes the key it
+        sends back into it. That is right for rolling codes, whose counter advances there: the new
+        key is kept. For a fixed code it is a trap (Momentum/Unleashed "custom button" feature,
         lib/subghz/protocols/princeton.c and friends): the encoder takes the button from a global
-        that ``subghz rx`` decoding and the Sub-GHz app leave behind, and ``tx_from_file``
-        deserializes straight from the file, so a stale value both sends the wrong button and
-        writes that key back into the file. So the global is cleared first (a ``tx_from_file``
-        of an unopenable path runs only the cleanup) and a key file that changed on disk is
-        restored afterwards.
+        that ``subghz rx`` decoding and the Sub-GHz app leave behind, so a stale value sends the
+        wrong button and stores it. So the global is cleared first (a ``tx_from_file`` of an
+        unopenable path runs only the cleanup) and a fixed-code file that changed is restored.
 
-        Returns ``{"sent", "path", "frequency", "protocol", "repeat", "device", "radio",
-        "file_restored", "output"}`` plus ``"warning"`` when something needs attention.
+        A path with spaces is quoted; where the firmware does not support that (Momentum), a
+        temporary copy is sent and a new rolling-code key written back to ``path``.
+
+        Returns ``{"sent", "path", "frequency", "protocol", "repeat", "air_time_s", "device",
+        "radio", "file_restored", "output"}`` plus ``"warning"`` when something needs attention.
         ``sent`` is False when the firmware refused (region lock, unreadable file, ...).
+        ``air_time_s`` is the time of all repeats, ``None`` for keys. When a rolling-code key
+        advanced: ``"counter_advanced": True``, ``"key_before"`` and ``"key_after"``. When the
+        transmission did not end in time it was stopped: ``"interrupted": True``, with ``sent``
+        True if it had begun.
 
         Raises:
-            ValueError: bad path (the CLI argument parser cannot take spaces), repeat or device.
+            ValueError: bad path, repeat or device, or more than :data:`SUBGHZ_TX_MAX_AIR_TIME_S`
+                of air time.
+            RpcError: the file cannot be read (one that does not exist gives ``sent`` False).
+            FlipperError: a path with spaces could not be copied.
             RpcAppActive: an RPC-mode app is running (the CLI would close it).
+            FlipperTimeout: no answer, and nothing shows that a transmission began.
+            FlipperCancelled: cancelled; the transmission was stopped.
         """
         self._require_cli("subghz_tx_file (Sub-GHz transmission from a file)")
         path = _check_path(path)
-        if " " in path:
-            raise ValueError("the CLI cannot take a path with spaces; rename the file first")
+        if '"' in path:
+            raise ValueError("the CLI cannot take a path with a double quote")
         if not path.lower().endswith(".sub"):
             raise ValueError("expected a .sub file")
-        if not 1 <= repeat <= SUBGHZ_TX_MAX_REPEAT:
-            raise ValueError(f"repeat must be 1..{SUBGHZ_TX_MAX_REPEAT}")
+        self._subghz_repeat(repeat, None)
         if device not in (None, 0, 1):
             raise ValueError("device must be 0 (internal CC1101), 1 (external CC1101) or None (auto)")
         warnings: list[str] = []
@@ -1381,34 +1792,69 @@ class FlipperDevice:
                     f"the RPC-mode app {self.rpc_app_name or '(unknown)'!r} is running: a CLI command "
                     "ends the RPC session and the Flipper closes the app. Close it with app_exit first"
                 )
-            before = self._subghz_snapshot(path)
+            fields: dict[str, str] = {}
+            seconds: float | None = None
+            before: bytes | None = None
+            try:
+                fields, seconds, before = self._subghz_read(path)
+            except RpcError as exc:
+                if exc.status != flipper_pb2.ERROR_STORAGE_NOT_EXIST or " " in path:
+                    raise  # else the firmware says so in its output
+            repeat = self._subghz_repeat(repeat, fields.get("Protocol"))
+            total = None if seconds is None else seconds * repeat
+            if total is not None and total > SUBGHZ_TX_MAX_AIR_TIME_S:
+                raise ValueError(
+                    f"refused: {path} takes {seconds:.1f} s to send, {total:.0f} s with repeat={repeat}; at most "
+                    f"{SUBGHZ_TX_MAX_AIR_TIME_S:g} s of air time are allowed"
+                )
+            if timeout is None:
+                # Each replay reads the file again and waits 0.2 s (subghz_cli.c). A repeat of a key
+                # takes 0.05-1 s, depending on the protocol.
+                timeout = 10.0 + repeat * 1.5 if total is None else 15.0 + total * 1.2 + repeat * 0.6
+                timeout = max(timeout, 60.0)
+            if fields.get("Protocol") == "RAW":
+                before = None  # recordings are not rewritten
+            sender = _SubghzSender(self, path, repeat, before, timeout, warnings)
             restored = False
+            advanced: dict[str, Any] = {}
+            sent = interrupted = False
             try:
                 try:
                     used = 0 if device == 0 else self._subghz_probe_external()
                     if device == 1 and used == 0:
                         warnings.append("no external CC1101 answered; the firmware used the internal radio")
-                    arg = 0 if device == 0 else 1  # 1 is safe: the firmware falls back to internal
-                    self.transport.cli(f"subghz tx_from_file {_SUBGHZ_RESET_PATH} 1 0", timeout=10.0)
-                    out = self.transport.cli(f"subghz tx_from_file {path} {repeat} {arg}", timeout=timeout)
+                    # 1 is safe: the firmware falls back to internal
+                    out, interrupted = sender.send(0 if device == 0 else 1)
+                    sent = _SUBGHZ_TX_OK_RE.search(out) is not None and not _SUBGHZ_TX_ERROR_RE.search(out)
+                except FlipperError:
+                    sent = sender.started  # nobody knows: never go back to a used rolling code
+                    raise
                 finally:
                     self._resume_rpc()
             finally:
                 # Also after a cancel/timeout: the encoder rewrites the file as soon as it starts.
-                if before is not None:
-                    restored = self._subghz_restore(path, before, warnings)
+                restored, advanced = self._subghz_settle(sender, fields, sent)
+        if interrupted:
+            warnings.append(
+                f"the transmission did not end within {timeout:g} s and was stopped; the signal was sent at least "
+                "in part, so do not simply send it again"
+            )
         match = _SUBGHZ_TX_OK_RE.search(out)
         result: dict[str, Any] = {
-            "sent": bool(match) and not _SUBGHZ_TX_ERROR_RE.search(out),
+            "sent": sent,
             "path": path,
             "frequency": int(match.group("freq")) if match else None,
-            "protocol": match.group("proto") if match else None,
+            "protocol": match.group("proto").strip() if match else None,
             "repeat": repeat,
+            "air_time_s": None if total is None else round(total, 3),
             "device": used,
             "radio": SUBGHZ_RADIOS.get(used, "unknown") if used is not None else "unknown",
             "file_restored": restored,
+            **advanced,
             "output": out.strip(),
         }
+        if interrupted:
+            result["interrupted"] = True
         if warnings:
             result["warning"] = "; ".join(warnings)
         return result
@@ -1426,58 +1872,115 @@ class FlipperDevice:
             return None
         return int(match.group("device"))
 
-    def _subghz_restore(self, path: str, before: bytes, warnings: list[str]) -> bool:
-        """Write ``before`` back if the firmware changed the file; never raises (best effort).
+    def _subghz_settle(
+        self, sender: _SubghzSender, fields: dict[str, str], sent: bool
+    ) -> tuple[bool, dict[str, Any]]:
+        """After sending: keep an advanced rolling-code key, undo any other change of the file.
 
-        A failure must not hide that the signal already went out (the caller would retry and
-        transmit twice), so it becomes a warning.
+        Returns ``(file restored, result fields)``. Never raises (best effort): a failure must not
+        hide that the signal already went out (the caller would retry and transmit twice), so it
+        becomes a warning.
         """
+        path, before, warnings = sender.path, sender.before, sender.warnings
+        restored = False
+        advanced: dict[str, Any] = {}
+        # A cancelled call must still get its file back, but storage_read would see the event and give up.
+        cancel_event, self.transport.cancel_event = self.transport.cancel_event, None
         try:
-            after = self._subghz_snapshot(path)
-            if after is None or after == before:
-                return False
-            self.storage_write(path, before)
+            after = self.storage_read(sender.sent_path) if before is not None and sender.started else before
+            written = _subghz_fields(after or b"")
+            if before is None or after is None or after == before:
+                pass
+            elif (
+                sent
+                and written.get("Key")  # else the link died while the firmware rewrote the file
+                and written.get("Protocol") == fields.get("Protocol")
+                and fields.get("Protocol") not in _SUBGHZ_FIXED_CODES
+            ):
+                advanced = {
+                    "counter_advanced": True,
+                    "key_before": fields.get("Key"),
+                    "key_after": written["Key"],
+                }
+                if sender.copied:
+                    self.storage_write(path, after)
+            elif not sender.copied:
+                self.storage_write(path, before)
+                restored = True
+                if sent:
+                    warnings.append(
+                        "the firmware rewrote the file while sending (it may have sent a different button than "
+                        "the file holds); the original file was restored"
+                    )
         except Exception as exc:  # noqa: BLE001 - reported, the transmission result matters more
-            logger.warning("could not restore %s after transmitting: %s", path, exc)
-            warnings.append(f"the firmware may have rewritten the file and restoring it failed ({exc})")
-            return False
-        warnings.append(
-            "the firmware rewrote the file while sending (it may have sent a different button than "
-            "the file holds); the original file was restored"
-        )
-        return True
-
-    def _subghz_snapshot(self, path: str) -> bytes | None:
-        """Content of a small (key) ``.sub`` file to guard, or ``None`` (missing, RAW-sized)."""
-        try:
-            stat = self.storage_stat(path)
-            if stat is None or stat.get("type") != "file" or int(stat.get("size") or 0) > _SUBGHZ_GUARD_MAX_BYTES:
-                return None
-            return self.storage_read(path)
-        except (FlipperDisconnected, FlipperCancelled):
-            raise
-        except FlipperError as exc:
-            logger.warning("could not snapshot %s before transmitting: %s", path, exc)
-            return None
+            logger.warning("could not settle %s after transmitting: %s", path, exc)
+            if advanced:
+                warnings.append(
+                    f"the rolling-code counter advanced, but writing the new key to {path} failed ({exc}): the next "
+                    f"transmission would repeat a used code. The new key is {advanced['key_after']}"
+                )
+            else:
+                warnings.append(f"the firmware may have rewritten the file and restoring it failed ({exc})")
+        finally:
+            if sender.copied:
+                with contextlib.suppress(FlipperError):
+                    self.storage_delete(_SUBGHZ_COPY_PATH)
+            self.transport.cancel_event = cancel_event
+        return restored, advanced
 
     # ------------------------------------------------------------------ desktop
 
     def is_locked(self) -> bool:
-        """``True`` if the desktop is locked (status OK = locked, ERROR = not locked)."""
+        """``True`` if the desktop is locked (status OK = locked, ERROR = not locked).
+
+        Momentum and RogueMaster answer this for a PIN lock only (``desktop_lock`` clears the lock
+        flag otherwise): there a "locked" status broadcast stands until the next broadcast. A lock
+        without a PIN from before the RPC session is not seen at all: see :meth:`lock_state`.
+        """
+        self.locked = self._ask_locked() or (self._lock_broadcast is True and self._no_pin_lock_is_silent())
+        return self.locked
+
+    def _ask_locked(self) -> bool:
+        """The bare answer of ``desktop_is_locked_request``."""
         try:
             self._rpc(_main("desktop_is_locked_request"), "desktop is locked")
-            locked = True
         except RpcError as exc:
             if exc.status != flipper_pb2.ERROR:
                 raise
-            locked = False
-        self.locked = locked
-        return locked
+            if self._lock_confirmed:  # that lock is over; a new one would have been broadcast
+                self._lock_confirmed = self._lock_broadcast = False
+            return False
+        self._lock_confirmed = True
+        return True
+
+    def lock_state(self) -> str:
+        """The desktop's lock, as far as the firmware tells.
+
+        Returns:
+            ``"pin"``: locked with a PIN (only Momentum and RogueMaster tell it apart), ``"locked"``,
+            ``"unlocked"``, or ``"unknown"``: Momentum or RogueMaster says that there is no PIN
+            lock, and no status broadcast has come yet. The desktop may be locked without a PIN.
+        """
+        locked = self._ask_locked()
+        if not self._no_pin_lock_is_silent():
+            return "locked" if locked else "unlocked"
+        if locked:
+            return "pin"
+        return "unknown" if self._lock_broadcast is None else "locked" if self._lock_broadcast else "unlocked"
+
+    def _no_pin_lock_is_silent(self) -> bool:
+        """This firmware says "not locked" while the desktop is locked without a PIN."""
+        return self.fork() in (Fork.MOMENTUM, Fork.ROGUEMASTER)
 
     def unlock(self) -> None:
-        """Unlock the desktop (only possible without a PIN over USB)."""
+        """Unlock the desktop.
+
+        Always sends the request, whatever :meth:`is_locked` says: only the lock and PIN screens
+        handle it (desktop_scene_locked.c), anywhere else it does nothing. It also ends a PIN lock
+        if the firmware still takes RPC requests then.
+        """
         self._rpc(_main("desktop_unlock_request"), "desktop unlock")
-        self.locked = False
+        self.locked = self._lock_broadcast = self._lock_confirmed = False
 
     # ------------------------------------------------------------------ gpio
 
@@ -1561,6 +2064,7 @@ class FlipperDevice:
                     "ends the RPC session and the Flipper closes the app. Close it with app_exit first "
                     "(or explicitly allow closing it)"
                 )
+            self.no_arrow_send_at = None  # e.g. `loader open` and `input send` change the screen
             try:
                 return self.transport.cli(command, timeout=timeout, interrupt_after=interrupt_after, answer=answer)
             finally:
@@ -1589,6 +2093,7 @@ class FlipperDevice:
                     f"the RPC-mode app {self.rpc_app_name or '(unknown)'!r} is running: the NFC CLI ends "
                     "the RPC session and the Flipper closes the app. Close it with app_exit first"
                 )
+            self.no_arrow_send_at = None
             try:
                 results = self.transport.nfc_session(commands)
             finally:
@@ -1605,3 +2110,66 @@ class FlipperDevice:
             self.transport.ensure_rpc()
         except FlipperError as exc:
             logger.warning("could not switch back to RPC after CLI command: %s", exc)
+
+
+class _SubghzSender:
+    """One ``subghz tx_from_file`` of :meth:`FlipperDevice.subghz_tx_file`.
+
+    Attributes:
+        path: the ``.sub`` file the caller named.
+        before: its content before sending, ``None`` for a RAW recording.
+        copied: the firmware could not take ``path``, so a temporary copy is or was sent.
+        started: the transmitting command was given to the Flipper.
+    """
+
+    def __init__(
+        self, device: FlipperDevice, path: str, repeat: int, before: bytes | None, timeout: float, warnings: list[str]
+    ) -> None:
+        self.device = device
+        self.path = path
+        self.repeat = repeat
+        self.before = before
+        self.timeout = timeout
+        self.warnings = warnings
+        self.copied = False
+        self.started = False
+
+    @property
+    def sent_path(self) -> str:
+        """The file the firmware read (and may have rewritten)."""
+        return _SUBGHZ_COPY_PATH if self.copied else self.path
+
+    def send(self, radio: int) -> tuple[str, bool]:
+        """Transmit; return ``(output, stopped at the timeout)``. Call with the transport lock held."""
+        if " " not in self.path:
+            return self._run(self.path, radio)
+        # tx_from_file takes a quoted path on official (1.5+), Unleashed and RogueMaster, not on Momentum.
+        if self.device.fork() not in (Fork.MOMENTUM, Fork.UNKNOWN):
+            out, interrupted = self._run(f'"{self.path}"', radio)
+            if _SUBGHZ_TX_OK_RE.search(out):
+                return out, interrupted
+        self._copy()
+        out, interrupted = self._run(_SUBGHZ_COPY_PATH, radio)
+        return out.replace(_SUBGHZ_COPY_PATH, self.path), interrupted
+
+    def _run(self, cli_path: str, radio: int) -> tuple[str, bool]:
+        cli = self.device.transport.cli
+        cli(f"subghz tx_from_file {_SUBGHZ_RESET_PATH} 1 0", timeout=10.0)
+        self.started = True
+        try:
+            return cli(f"subghz tx_from_file {cli_path} {self.repeat} {radio}", timeout=self.timeout), False
+        except FlipperTimeout as exc:
+            if _SUBGHZ_TX_OK_RE.search(exc.partial_output) is None:
+                raise
+            return exc.partial_output, True
+
+    def _copy(self) -> None:
+        self.copied, self.started = True, False
+        if self.before is not None:
+            self.device.storage_write(_SUBGHZ_COPY_PATH, self.before)
+            return
+        with contextlib.suppress(RpcError):  # left over: `storage copy` does not replace a file
+            self.device.storage_delete(_SUBGHZ_COPY_PATH)
+        out = self.device.transport.cli(f'storage copy "{self.path}" {_SUBGHZ_COPY_PATH}', timeout=_LONG_TIMEOUT)
+        if out.strip():
+            raise FlipperError(f"could not copy {self.path} to a path without spaces: {out.strip()}")

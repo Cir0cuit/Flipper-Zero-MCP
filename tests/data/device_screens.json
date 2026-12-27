@@ -1,0 +1,26 @@
+{
+ "tiles, first": {
+  "frame": "eNp9kr1SwkAQx/eEkWPGGczQUEmupBKsLIRQhqcwH6/hjMaOTt8gb2BhkdJgo4yFPgEkFaWgBcdIgptPkyD8Z3azyf7vdjK/BX+TUWU5m05ny5eptCnIB4D1AcnIMAzM1VZrcM9G2Ya/LliZIAwHoYaCwArW3BT+8/15+vjGfc/rWO+5Fs4PIlXl/Bk6g8HZ7RUQKGU7gTdnRdnOF8qxC5/RmhlRsyyrtjmZTHo+JmnzdDndNZ/Lr3KbrPCXKHDglNL51nwOjijaMJeJyxgZMeaGhW2aNtiiyCNrU0p1EUa72+1FKYhETXQ3RSWRriiqFuSw1jVNU9PetRRZ9aAfp8Cu6UkRv4XWHClXGDMDyRKDjQV3L1RixEk1qp39/Im7ctMgRf45qLReJuB5QMp1WtkLtSaUDo8ajRooTbClvVaHPbA0tvjjoy3L8h1gywGOyMiCUvkDeL/f5yCapvLPpVzs3yB4PEgB7fR45/w5reJlK3R2cCUWxVUJSKkhv4hQXGHWU7YZqJkFiNgqyfEt/rH+LgtOqIVV+QWs5UV4",
+  "text": "> Apps  RFID  Infrared\nSubGHz  NFC  GPIO"
+ },
+ "tiles, middle": {
+  "frame": "eNp9UstOg0AUvVMboYlJS7qpK5g/aBMTY1KEJSZ+BKUf0C8wSFy58xP4A3d0S1fGhY+dS+EPqhumSWW8w6M8qj3hnlzmHs6EnAvbDqmw6Z1Setq7oCvSQroFSHkdrusiJx8fy8WnUR+kANBwpYpyf5XhXlFoy5VDDVL3ZPB+fSaRTufVGtcnnIuqgT3p/DUIXm7ueMq3jZGQQxNh9I2IwtYxamvKtWVZa4gp/j1SCKav/Xe/tDxfvqXHQRAkXOJSkiT9vfsZRJoWoqtwIytK46wJfT+EUNNY7qpqdol5VgvHmeUkqoRrAKjGDlPDuNQFZ/1U1/XL3UxFY+E6F4YF2fbMceZlU7xlro2kYuWZesTDhz4rcTv/hpR4Bc283mR1WBpv4l2Rg/nLwy6Bnx8g3aEs7eVfP+grR8cno1EfbBVC46A0oo90V3/lP8bgHwBHETCMjHzJsvUOzDRNBprv23+YMs28ZcDwQxlQLg/+vX8t99Bsg8oJroTQrutSkRSmgVHnCRUdcr4OeOCU+VerUg6zPpc3V6WSVmbii6bWNX4BJ0lDqg==",
+  "text": "Apps  > RFID  Infrared\nSubGHz  NFC  GPIO"
+ },
+ "tiles, last": {
+  "frame": "eNqFkr9qwlAUxs91idkstNBOuSk+QAsdWrBoxCEdCnWsUMgfWqmTPoCEjG6ldHGzb9C1k9eptOAbCOrmJk4mUJLef9VEpf1IbnIPv3tOwvfBdwal5FMZr9X327CVLEffAFuooVMZfrrK0ShOSNOK8W5FADEkVCh38+Vyvlu+zCBIKY430Ai1jTa6vr9D7QMUbaGpKRNA2u4PkE1nEJim+QYTgCnSQww4wEAwJjBhy475ASAUoj21c3WKwivTzO6cr8zH/fFciZVx31Pi5VJZLlc1OV/DlmW5lus4jm3ZjuOyHb9tVpFbyytKVMrmvMOOCWAtjha5CnItyPdCosakbZgaqmrnk6mjqiH6x39q/yvVVgC20KOL1nTg+wv1sesbgw00ZapHyMdoOB6OPgjx/vYfoHlTrdRqlepN85+onOf3X+qZxeHZw9fz8WADFaSwn2B9iga6zn49LPVyWVlfNQ1AXCIvWfqkuxwu4VzA4jJhcfmdf0KJJyC9HqFp0pFOEzWDqU7jxMlSD/OuwtSE/SIDIgCyvvKfRUKkQnguQb7yc+46KvZvyzXnisVuNOoW7+sVfwD9FFK9",
+  "text": "iButton  U2F  > MNTM\nBad KB  WiFi Mar  Settings"
+ },
+ "tiles, second row": {
+  "frame": "eNp9UjtuwkAQHZsotiUUcAeVvSVVIEqRSIApbSl3AJsDcIFIhHSUOUG4QUpKllSpEm4AnMAmjRcJ2Rl/IPbyedI8jXeeZ7V6D3ai8I+tUiWkqjySucAh2AHkpMJoNEJWajXrLS8/khJVHVsxxqpKOGkIGUhXxfLi6V4SRPHbrGcnIery0odPaFjW3eszCFC4KEXQ1S9iRbljlGaUnmmaHqwJPgeJQmein1vKzC+zLmzxSTIwYLIse0dSBitdp7g12ibMCVnHDZ1MKFBdZ4lU03t79OMaOI6dUFR7DA3gpLYT/xD1feeUtB/NU4rkTn/fpF+xNAgz0FwfeThE8l0tOwngyP+U7JHSuOy/sN6uD8WnKntJyHwXWRSRXJ/lRsCZWlIL18VKpQQ9Dahx0f8V+SCHOvIf8TOdTgchvlcLpeXSCG58f3obSrPZTAqX3e77ifuZ3nlB4zExMmzQ/vLZ+z1ZMRewRWUDI7Hho6IZhtFutVrtiJtGM+2QmziJD1rYaJDzP81KEgA7Zz8flWS6j4rNReUPch46Xg==",
+  "text": "Apps  RFID  Infrared\n> SubGHz  NFC  GPIO"
+ },
+ "folder, parent row": {
+  "frame": "eNq9kTEOgkAURCfRyC4hwVBZcgRLOjwKFTYWFCZuQWClouYE2hFPgTfhCJRbbfzLUmhCCb7s//mzzSQz/aCUiA6RUH9mgFACiMuyKJIkSdNzSdymWZ8YeMGgXYPHmDKiaZoLNISUClnbHsE0Q1bXmV1GacYGLIH175+G9/0uSXRhGJ4AKeU0wNdaGOvv7yd8Eg5j3DHbB8nxOa67AXe3a/n/5J9XVXOFDoLAoxZIVTlWYyb/B3pqoAPdlH5vZwxfLt/ATP4UO+d8ZxuA/THCmepY3P8D3n3xQA==",
+  "text": "> ..\nBluetooth\nGames\nGPIO\niButton"
+ },
+ "setting": {
+  "frame": "eNqdUktOwzAQHcegmgjJNwhe9hbNJRC7qkdgExJRsH2UniTqUXyJ7qqI+TgfBBQpo9ieGc+M8/QeAFmSFWPkRR6lzs65M2dOlJICiCnCDUvcdJLiNDbQkQvqqT1dkjhWKWVhY4wFi5F4QIfZUIZSZanlkhN/m1X63lDDdvs0N3Akdleo7OkXfR3IKl7e+2HYD77Cg9x1VvV+8H0lI2gWjd0vJvbiXPEHnmEXyLq2bbvwGvDjLbw1x7DSsNvT3jXNR8jjKGzbdyk4fno6dvy+mHPIGnImAgAhW6h0M/OL2/ifCpBm1gHEGjlOcVE88z+9D5nkkS4mW2TBKhhFsFTHbRUAmMfywYAuClt8F83M//R+yv864loLP8+hmtpBQqQMP8cHDA+/4rcs9AnXavgyx2SEWKJoNxNi+wP/F3uW9ng=",
+  "text": "Hand Orient  Righty  >\n> Units  Metric  >\nTime Format  24h  >\nDate Format  D/M/Y  >"
+ }
+}
