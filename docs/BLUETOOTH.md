@@ -214,8 +214,6 @@ This holds for official and Unleashed firmware. Momentum and RogueMaster close B
 their setting "Allow BLE RPC While Locked" is on. Calls then fail with a message that says to unlock the device, and work
 again after the unlock.
 
-This section comes from reading the firmware sources and has not been tried on a device.
-
 ## Tried on real hardware
 
 Bluetooth was tried on Momentum dev firmware only.

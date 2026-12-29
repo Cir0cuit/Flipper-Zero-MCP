@@ -60,7 +60,6 @@ automatic tests run against a simulation of all four.
 > **Without CVP it might not work as described.** The server itself runs for everyone. But a Flipper Zero works with
 > radio, NFC, RFID, infrared and USB-keyboard emulation, which are dual-use, so the AI model's safeguards (guardrails)
 > may make it decline some requests or stop partway through a task, more often when the account is not in the program.
-> Other models and other MCP clients were not tested.
 >
 > **You are responsible for what is sent and read.** Use this only on devices and signals you own or are authorized to
 > test, and follow your local radio regulations. Operations that transmit, delete or reboot need a confirmation step: see

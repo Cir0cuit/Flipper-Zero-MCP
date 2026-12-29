@@ -601,8 +601,6 @@ and the MCP tools over stdio. Momentum advertises the bare device name, as read 
 Verified on hardware on Linux (BlueZ 5.88, bleak 3.1): the BlueZ agent flow with the code from `read_pairing_code` and
 with a code supplied by the caller, the link closed after pairing, connecting right after it, and connecting through a
 link BlueZ still holds.
-Still unverified: the auth-error texts matched as "not paired", bleak's disconnect callback on a
-Flipper-side drop, and stale-bond handling after "Forget all devices" on the Flipper.
 
 ## Fake Flipper (`flipper_zero_mcp/testing/fake_flipper.py`)
 ```python
