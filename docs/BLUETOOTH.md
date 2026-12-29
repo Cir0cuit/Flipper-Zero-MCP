@@ -216,8 +216,6 @@ again after the unlock.
 
 ## Tried on real hardware
 
-Bluetooth was tried on Momentum dev firmware only.
-
 ### Windows 11
 
 These work, both from Python (`FlipperDevice`) and through the MCP tools:
